@@ -21,6 +21,8 @@ from script_sentinel import (
     __version__,
     audit,
     authorization,
+    csp_builder,
+    csp_policy,
     findings,
     heuristics,
     scanner,
@@ -94,7 +96,7 @@ findings_app = typer.Typer(
 app.add_typer(findings_app, name="findings")
 csp_app = typer.Typer(
     help="Load CSP violation reports, review the groups they form and their rolling "
-    "aggregates, and run the Kafka consumer.",
+    "aggregates, run the Kafka consumer, and build, compare and roll out a policy.",
     no_args_is_help=True,
 )
 app.add_typer(csp_app, name="csp")
@@ -2017,3 +2019,286 @@ def csp_consume(
         f"written, {stats.duplicates} duplicates skipped, {stats.poison} unreadable"
         + (f", dropped: {dropped}" if dropped else "")
     )
+
+
+# --- The CSP builder --------------------------------------------------------------------------
+
+PageOption = Annotated[
+    str | None, typer.Option("--page", help="Only this page's scripts (e.g. the checkout).")
+]
+GranularityOption = Annotated[
+    csp_builder.Granularity,
+    typer.Option(
+        help="How third-party scripts are named: origin, directory or url.", case_sensitive=False
+    ),
+]
+NonceOption = Annotated[
+    bool,
+    typer.Option(
+        "--nonce", help="Cover scripts that carry a nonce with a per-response 'nonce-{nonce}'."
+    ),
+]
+FromReportsOption = Annotated[
+    csp_builder.FromReports,
+    typer.Option(
+        "--from-reports",
+        help="Take non-script sources from reports: none, passive (images, styles, fonts, "
+        "media, frames) or all (adds connect-src, form-action, worker-src).",
+        case_sensitive=False,
+    ),
+]
+MinReportsOption = Annotated[
+    int, typer.Option(min=1, help="Reports a source needs in the window to be added.")
+]
+HoursOption = Annotated[
+    int,
+    typer.Option(min=1, max=csp_builder.MAX_WINDOW_HOURS, help="Report window in hours."),
+]
+ReportUriOption = Annotated[
+    str | None,
+    typer.Option(
+        "--report-uri",
+        help="Where browsers should send reports. Defaults to this collector under "
+        "SENTINEL_PUBLIC_URL.",
+    ),
+]
+
+# `sentinel csp checklist --fail-if-not-ready` exits with this when a step fails.
+EXIT_NOT_READY = 6
+
+
+def _builder_run[T](
+    url: str | None,
+    site: str,
+    options: csp_builder.Options,
+    then: Callable[[csp_builder.Context, csp_builder.Suggestion], T],
+) -> T:
+    public_url = Settings().public_url
+
+    async def work(session: AsyncSession) -> T:
+        checked = options.validate()
+        ctx = await csp_builder.load(session, site, hours=checked.hours)
+        return then(ctx, csp_builder.suggest(ctx, checked, public_url=public_url))
+
+    return _run(url, work)
+
+
+def _shorten(text: str, width: int = 60) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+@csp_app.command("suggest")
+def csp_suggest(
+    site: str,
+    page: PageOption = None,
+    granularity: GranularityOption = csp_builder.Granularity.ORIGIN,
+    nonce: NonceOption = False,
+    from_reports: FromReportsOption = csp_builder.FromReports.PASSIVE,
+    min_reports: MinReportsOption = csp_builder.DEFAULT_MIN_REPORTS,
+    hours: HoursOption = csp_builder.DEFAULT_WINDOW_HOURS,
+    report_uri: ReportUriOption = None,
+    header_only: Annotated[
+        bool, typer.Option("--header", help="Print only the policy, for scripts.")
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Suggest a policy from the approved inventory and recent CSP reports.
+
+    Script sources come only from approved scripts in each page's latest scan; reports add
+    sources for the other directives. Everything left out is listed with the reason.
+    """
+    options = csp_builder.Options(
+        page=page,
+        granularity=granularity,
+        nonce=nonce,
+        from_reports=from_reports,
+        min_reports=min_reports,
+        hours=hours,
+        report_uri=report_uri,
+    )
+    suggestion = _builder_run(url, site, options, lambda _ctx, s: s)
+    if as_json:
+        typer.echo(json.dumps(suggestion.to_dict(), indent=2))
+        return
+    if header_only:
+        typer.echo(suggestion.policy_text())
+        return
+    scope = f"page {page}" if page else f"site {site}"
+    typer.echo(f"Suggested policy for {scope} (reports from the last {hours}h)")
+    typer.echo("")
+    for name, value in suggestion.headers().items():
+        typer.echo(f"  {name}: {value}")
+    typer.echo("")
+    for item in suggestion.to_dict()["directives"]:
+        typer.echo(f"  {item['name']}")
+        for source in item["sources"]:
+            detail = source["detail"]
+            more = f" (+{len(detail) - 1} more)" if len(detail) > 1 else ""
+            why = _shorten(detail[0], 70) + more if detail else ""
+            typer.echo(f"    {_shorten(source['source'], 58):<58}  {source['origin']:<9}  {why}")
+    if suggestion.excluded:
+        typer.echo("\nLeft out (blocked once enforced):")
+        for excluded in suggestion.excluded:
+            where = " (payment page)" if excluded.payment_page else ""
+            typer.echo(f"  {excluded.status.value:<8}  {excluded.locator}{where}")
+    if suggestion.candidates:
+        typer.echo("\nAsked for by reports, not included:")
+        for cand in suggestion.candidates:
+            typer.echo(
+                f"  {cand.directive:<12} {_shorten(cand.source, 40):<40} "
+                f"{cand.reports:>6} reports  {cand.reason}"
+            )
+    if suggestion.sri:
+        typer.echo("\nPinned but not integrity-checked by the browser; add:")
+        for advice in suggestion.sri:
+            typer.echo(f'  {advice.locator}\n    integrity="{advice.integrity}" crossorigin')
+    for warning in suggestion.warnings:
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+
+
+_CHECK_LABEL = {
+    csp_policy.Outcome.ALLOWED: "allowed",
+    csp_policy.Outcome.BLOCKED: "BLOCKED",
+    csp_policy.Outcome.UNKNOWN: "unknown",
+}
+
+
+@csp_app.command("compare")
+def csp_compare(
+    site: str,
+    candidate: Annotated[
+        str | None,
+        typer.Option("--candidate", help="A policy to try against the inventory and the reports."),
+    ] = None,
+    page: PageOption = None,
+    granularity: GranularityOption = csp_builder.Granularity.ORIGIN,
+    nonce: NonceOption = False,
+    from_reports: FromReportsOption = csp_builder.FromReports.PASSIVE,
+    min_reports: MinReportsOption = csp_builder.DEFAULT_MIN_REPORTS,
+    hours: HoursOption = csp_builder.DEFAULT_WINDOW_HOURS,
+    report_uri: ReportUriOption = None,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Decide every script on every page against the deployed policies (enforced and
+    report-only, from the latest scan), the suggestion and an optional candidate."""
+    options = csp_builder.Options(
+        page=page,
+        granularity=granularity,
+        nonce=nonce,
+        from_reports=from_reports,
+        min_reports=min_reports,
+        hours=hours,
+        report_uri=report_uri,
+    )
+    comparison = _builder_run(
+        url, site, options, lambda ctx, s: csp_builder.compare(ctx, s, candidate)
+    )
+    if as_json:
+        typer.echo(json.dumps(comparison.to_dict(), indent=2))
+        return
+    sets = list(comparison.summary)
+    set_labels: dict[str, str] = {
+        "enforced": "enforced",
+        "report_only": "report-only",
+        "suggested": "suggested",
+        "candidate": "candidate",
+    }
+    for warning in comparison.candidate_warnings:
+        typer.secho(f"warning: candidate: {warning}", fg=typer.colors.YELLOW, err=True)
+    for pc in comparison.pages:
+        where = ", payment page" if pc.payment_page else ""
+        scanned = f"scanned {pc.scanned_at:%Y-%m-%d %H:%M}Z" if pc.scanned_at else "never scanned"
+        typer.echo(f"{pc.url} ({scanned}{where})")
+        typer.echo(f"  enforced:    {'; '.join(pc.enforced) or '(none)'}")
+        typer.echo(f"  report-only: {'; '.join(pc.report_only) or '(none)'}")
+        for name in ("enforced", "report_only"):
+            for weakness in pc.weaknesses[name]:
+                typer.echo(f"  ! {set_labels[name]}: {weakness}")
+        if pc.scripts:
+            header = "".join(f"{set_labels[n]:>13}" for n in sets)
+            typer.echo(f"  {'status':<9}{'script':<52}{header}")
+            for sv in pc.scripts:
+                cells = "".join(
+                    f"{_CHECK_LABEL[sv.outcomes[n].outcome] if n in sv.outcomes else '-':>13}"
+                    for n in sets
+                )
+                typer.echo(f"  {sv.status.value:<9}{_shorten(sv.locator, 50):<52}{cells}")
+        typer.echo("")
+    typer.echo("Summary:")
+    for name, tally in comparison.summary.items():
+        typer.echo(
+            f"  {set_labels[name]:<12} {len(tally.approved_blocked)} approved blocked, "
+            f"{len(tally.unapproved_allowed)} unapproved allowed, {len(tally.unknown)} unknown"
+        )
+    for name, impact in comparison.reports.items():
+        typer.echo(
+            f"Reports in the last {hours}h against the {set_labels[name]} policy: "
+            f"{impact.allowed} allowed, {impact.blocked} blocked, {impact.unknown} unknown"
+        )
+        for row in impact.top_blocked[:5]:
+            typer.echo(f"  {row['reports']:>7}  {row['directive']:<16} {row['blocked']}")
+
+
+_STEP_COLOURS = {
+    csp_builder.Status.PASS: typer.colors.GREEN,
+    csp_builder.Status.WARN: typer.colors.YELLOW,
+    csp_builder.Status.FAIL: typer.colors.RED,
+    csp_builder.Status.TODO: typer.colors.BLUE,
+}
+
+
+@csp_app.command("checklist")
+def csp_checklist(
+    site: str,
+    page: PageOption = None,
+    granularity: GranularityOption = csp_builder.Granularity.ORIGIN,
+    nonce: NonceOption = False,
+    from_reports: FromReportsOption = csp_builder.FromReports.PASSIVE,
+    min_reports: MinReportsOption = csp_builder.DEFAULT_MIN_REPORTS,
+    hours: HoursOption = csp_builder.DEFAULT_WINDOW_HOURS,
+    report_uri: ReportUriOption = None,
+    fail_if_not_ready: Annotated[
+        bool,
+        typer.Option(
+            "--fail-if-not-ready", help=f"Exit {EXIT_NOT_READY} when any step fails (CI gates)."
+        ),
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """The rollout checklist: what has to be true before enforcing the policy."""
+    options = csp_builder.Options(
+        page=page,
+        granularity=granularity,
+        nonce=nonce,
+        from_reports=from_reports,
+        min_reports=min_reports,
+        hours=hours,
+        report_uri=report_uri,
+    )
+    result = _builder_run(
+        url,
+        site,
+        options,
+        lambda ctx, s: csp_builder.checklist(ctx, s, csp_builder.compare(ctx, s)),
+    )
+    if as_json:
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        counts = result.to_dict()["counts"]
+        verdict = "ready to enforce" if result.ready_to_enforce else "not ready to enforce"
+        typer.echo(
+            f"{site}: {verdict} ("
+            + ", ".join(f"{counts[s.value]} {s.value}" for s in csp_builder.Status)
+            + ")"
+        )
+        for step in result.steps:
+            mark = typer.style(f"[{step.status.value.upper():>4}]", fg=_STEP_COLOURS[step.status])
+            typer.echo(f"  {mark} {step.title}  ({step.id})")
+            typer.echo(f"         {step.detail}")
+            for item in step.items:
+                typer.echo(f"         - {item}")
+    if fail_if_not_ready and not result.ready_to_enforce:
+        raise typer.Exit(code=EXIT_NOT_READY)

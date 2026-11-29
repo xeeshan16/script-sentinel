@@ -661,3 +661,143 @@ class CspViolationList(BaseModel):
     total_groups: int = Field(description="Groups matching the filters, before the limit.")
     total_reports: int = Field(description="Reports counted towards those groups.")
     violations: list[CspViolationOut]
+
+
+# --- The CSP builder --------------------------------------------------------------------------
+
+
+class CspSourceOut(BaseModel):
+    source: str = Field(examples=["https://cdn.vendor.test", "'sha384-…'", "'self'"])
+    origin: Literal["baseline", "inventory", "nonce", "reports", "reporting"] = Field(
+        description="Where the source came from: the fixed baseline, an approved script, a "
+        "nonce placeholder, CSP reports, or the reporting endpoint."
+    )
+    detail: list[str] = Field(description="The scripts or reports behind it.")
+    reports: int = Field(description="Reports in the window that asked for it.")
+
+
+class CspDirectiveOut(BaseModel):
+    name: str
+    sources: list[CspSourceOut]
+
+
+class CspExcludedOut(BaseModel):
+    locator: str
+    status: AuthorizationStatus
+    pages: list[str]
+    payment_page: bool
+    effect: str
+
+
+class CspCandidateOut(BaseModel):
+    directive: str
+    source: str
+    reports: int = Field(description="Reports in the window that asked for it.")
+    reason: str = Field(description="Why it was left out.")
+
+
+class CspSriOut(BaseModel):
+    locator: str
+    integrity: str = Field(description="The value for the script tag's integrity attribute.")
+    pages: list[str]
+
+
+class CspSuggestionOut(BaseModel):
+    site: str
+    page: str | None
+    granularity: Literal["origin", "directory", "url"]
+    nonce: bool
+    from_reports: Literal["none", "passive", "all"]
+    min_reports: int
+    hours: int
+    window_start: datetime
+    policy: str = Field(description="The suggested policy, serialized.")
+    headers: dict[str, str] = Field(
+        description="Reporting-Endpoints plus the policy as report-only and enforced headers."
+    )
+    directives: list[CspDirectiveOut]
+    excluded: list[CspExcludedOut] = Field(description="Scripts left out: pending or rejected.")
+    candidates: list[CspCandidateOut] = Field(
+        description="Sources reports asked for that the policy doesn't include."
+    )
+    sri: list[CspSriOut] = Field(
+        description="Pinned third-party scripts served without an integrity attribute."
+    )
+    warnings: list[str]
+
+
+class CspCheckOut(BaseModel):
+    outcome: Literal["allowed", "blocked", "unknown"]
+    directive: str | None = Field(description="The directive that decided.")
+    reason: str
+
+
+class CspScriptVerdictOut(BaseModel):
+    locator: str
+    kind: ScriptKind
+    status: AuthorizationStatus
+    outcomes: dict[str, CspCheckOut] = Field(
+        description="By policy set: enforced, report_only, suggested, candidate (when the "
+        "page serves one or a candidate was given)."
+    )
+
+
+class CspDirectiveDiffOut(BaseModel):
+    directive: str
+    only_in_a: list[str] = Field(description="Sources only the report-only policy has.")
+    only_in_b: list[str] = Field(description="Sources only the enforced policy has.")
+    missing_in: Literal["a", "b"] | None
+
+
+class CspPageComparisonOut(BaseModel):
+    url: str
+    payment_page: bool
+    scanned_at: datetime | None
+    enforced: list[str] = Field(description="Content-Security-Policy values and <meta> policies.")
+    report_only: list[str]
+    weaknesses: dict[str, list[str]]
+    diff: list[CspDirectiveDiffOut] = Field(description="Report-only (a) against enforced (b).")
+    scripts: list[CspScriptVerdictOut]
+
+
+class CspTallyOut(BaseModel):
+    scripts: int
+    approved_blocked: list[str] = Field(description="Approved scripts the policy blocks.")
+    unapproved_allowed: list[str] = Field(
+        description="Pending or rejected scripts the policy lets run."
+    )
+    unknown: list[str]
+
+
+class CspReportImpactOut(BaseModel):
+    allowed: int
+    blocked: int
+    unknown: int
+    top_blocked: list[dict[str, Any]]
+
+
+class CspComparisonOut(BaseModel):
+    site: str
+    suggested: str
+    candidate: str | None
+    candidate_warnings: list[str]
+    pages: list[CspPageComparisonOut]
+    summary: dict[str, CspTallyOut]
+    reports: dict[str, CspReportImpactOut] = Field(
+        description="Reports in the window, evaluated against the suggested and candidate policies."
+    )
+
+
+class CspStepOut(BaseModel):
+    id: str
+    title: str
+    status: Literal["pass", "warn", "fail", "todo"]
+    detail: str
+    items: list[str]
+
+
+class CspChecklistOut(BaseModel):
+    site: str
+    ready_to_enforce: bool = Field(description="No step fails.")
+    counts: dict[str, int]
+    steps: list[CspStepOut]

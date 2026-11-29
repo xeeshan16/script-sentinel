@@ -14,13 +14,16 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
-from script_sentinel import sites, violations
+from script_sentinel import csp_builder, sites, violations
 from script_sentinel.api.schemas import (
+    CspChecklistOut,
+    CspComparisonOut,
     CspIngestOut,
     CspRollupOut,
+    CspSuggestionOut,
     CspViolationDetail,
     CspViolationList,
     CspViolationOut,
@@ -247,3 +250,90 @@ async def ingest_status(request: Request) -> dict[str, object]:
     kafka modes what is waiting, what was written or published, and the last error."""
     sink: ReportSink | None = request.app.state.csp_sink
     return {"mode": "direct"} if sink is None else sink.status()
+
+
+# --- The CSP builder --------------------------------------------------------------------------
+
+
+async def _builder_inputs(
+    session: Session,
+    settings: AppSettings,
+    name: str,
+    options: csp_builder.Options,
+) -> tuple[csp_builder.Context, csp_builder.Suggestion]:
+    options = options.validate()
+    ctx = await csp_builder.load(session, name, hours=options.hours)
+    return ctx, csp_builder.suggest(ctx, options, public_url=settings.public_url)
+
+
+def _options(
+    page: Annotated[str | None, Query(max_length=2048, description="Only this page.")] = None,
+    granularity: csp_builder.Granularity = csp_builder.Granularity.ORIGIN,
+    nonce: Annotated[
+        bool, Query(description="Cover scripts that carry a nonce with a per-response nonce.")
+    ] = False,
+    from_reports: csp_builder.FromReports = csp_builder.FromReports.PASSIVE,
+    min_reports: Annotated[int, Query(ge=1, le=1_000_000)] = csp_builder.DEFAULT_MIN_REPORTS,
+    hours: Annotated[
+        int, Query(ge=1, le=csp_builder.MAX_WINDOW_HOURS)
+    ] = csp_builder.DEFAULT_WINDOW_HOURS,
+    report_uri: Annotated[str | None, Query(max_length=512)] = None,
+) -> csp_builder.Options:
+    return csp_builder.Options(
+        page=page,
+        granularity=granularity,
+        nonce=nonce,
+        from_reports=from_reports,
+        min_reports=min_reports,
+        hours=hours,
+        report_uri=report_uri,
+    )
+
+
+BuilderOptions = Annotated[csp_builder.Options, Depends(_options)]
+
+
+@router.get("/v1/sites/{name}/csp/suggestion", responses=_ERRORS)
+async def get_suggestion(
+    name: str, session: Session, settings: AppSettings, options: BuilderOptions
+) -> CspSuggestionOut:
+    """A policy built from the approved inventory of each page's latest scan, plus CSP
+    reports from the last ``hours`` for the directives the inventory doesn't cover. Every
+    source says where it came from; what was left out says why."""
+    _, suggestion = await _builder_inputs(session, settings, name, options)
+    return CspSuggestionOut.model_validate(suggestion.to_dict())
+
+
+@router.get("/v1/sites/{name}/csp/compare", responses=_ERRORS)
+async def get_comparison(
+    name: str,
+    session: Session,
+    settings: AppSettings,
+    options: BuilderOptions,
+    candidate: Annotated[
+        str | None,
+        Query(
+            max_length=csp_builder.MAX_CANDIDATE_POLICY_CHARS,
+            description="A policy to try against the inventory and the reports.",
+        ),
+    ] = None,
+) -> CspComparisonOut:
+    """Each page's enforced and report-only policies (from its latest scan), the
+    suggestion and an optional candidate, decided for every script on the page: approved
+    scripts a policy blocks, and unapproved ones it lets run."""
+    ctx, suggestion = await _builder_inputs(session, settings, name, options)
+    comparison = csp_builder.compare(ctx, suggestion, candidate)
+    return CspComparisonOut.model_validate(comparison.to_dict())
+
+
+@router.get("/v1/sites/{name}/csp/checklist", responses=_ERRORS)
+async def get_checklist(
+    name: str, session: Session, settings: AppSettings, options: BuilderOptions
+) -> CspChecklistOut:
+    """The rollout checklist: what has to be true before switching from report-only to
+    enforcement, in order, each step pass, warn, fail or todo."""
+    ctx, suggestion = await _builder_inputs(session, settings, name, options)
+    comparison = csp_builder.compare(ctx, suggestion)
+    return CspChecklistOut.model_validate(
+        csp_builder.checklist(ctx, suggestion, comparison).to_dict()
+    )

@@ -123,6 +123,13 @@ class Settings(BaseSettings):
         description="Hourly rollups older than this are pruned. Comparing a window with "
         "the one before it needs twice the window.",
     )
+    public_url: str | None = Field(
+        default=None,
+        pattern=r"^https?://[^\s/?#]+(/[^\s?#]*)?$",
+        max_length=512,
+        description="Where browsers reach this service (e.g. https://sentinel.example.com). "
+        "Suggested policies point report-uri and Reporting-Endpoints at its collector.",
+    )
     kafka_bootstrap_servers: str | None = Field(
         default=None, description="Comma-separated host:port list (kafka mode)."
     )
