@@ -742,3 +742,142 @@ blocked host.
 **Next (day 9):** the CSP builder. Suggest a policy from the approved script inventory and
 the reports seen, compare report-only with the enforced policy, and give a rollout
 checklist.
+
+## Day 9 — 2026-11-29: CSP builder
+
+**Done**
+
+- `csp_policy.py`: CSP Level 3 as data, with no I/O.
+  - Parsing follows the spec's rules: the first occurrence of a directive wins, and a
+    header can carry several comma-separated policies, each enforced. Repeated
+    directives, unknown directives and invalid sources become warnings and are dropped,
+    as browsers drop them.
+  - Every source expression is classified: keyword, nonce, hash, scheme, host or `*`.
+    Serialization uses a conventional directive order.
+  - Matching follows the spec's algorithms:
+    - directive fallback (`script-src-elem` → `script-src` → `default-src`, `worker-src`
+      through `child-src`, and so on);
+    - scheme matching with the `http:` → `https:` and `ws:` upgrades;
+    - `*.` host wildcards, ports (including `*` and the 80 → 443 upgrade) and
+      percent-decoded paths;
+    - `'self'`, including the secure upgrade on default ports;
+    - `*` not matching `data:` or `blob:`.
+  - `check_script` decides one parser-inserted `<script>` the way the pre-request and
+    inline checks do:
+    - nonce first, then integrity metadata against hash sources;
+    - `'strict-dynamic'` ignores host sources;
+    - `'unsafe-inline'` is ignored next to a nonce, a hash or `'strict-dynamic'`;
+    - inline blocks are matched by SHA-256, SHA-384 or SHA-512 hash.
+  - Nonces are compared through the same 16-character digest the scanner already stores,
+    so the nonce itself is never kept.
+  - `check_resource` decides a reported URL, scheme or `inline`/`eval` keyword.
+  - Anything the stored data can't decide comes back `unknown`, not a guess: a SHA-256
+    source when only the body's SHA-384 is known, an inline report, or a URL report under a
+    nonce.
+  - Also: `diff` (per directive, with nonces compared as "a nonce") and `weaknesses`
+    (`'unsafe-inline'` that is really in force, `'unsafe-eval'`, `*`, `https:`/`data:`
+    in script-src, `object-src` that isn't `'none'`, no `base-uri`, no reporting).
+- `csp_builder.py` loads, in a few queries:
+  - each page's latest two successful snapshots, using a window function. The latest is
+    the inventory and the deployed policies. The one before only tells whether nonces
+    change;
+  - inline bodies, for SHA-256/512 hashes. External bodies are never loaded;
+  - report groups seen in the window;
+  - hosts named in high or critical findings (`hosts_added`, `hidden_hosts`), whatever
+    the finding's status.
+- `suggest` builds the policy.
+  - Script sources come only from approved scripts:
+    - `'self'` for same-origin code;
+    - a host source at `origin`, `directory` or `url` granularity, with `;` and `,`
+      percent-encoded. IPv6 literals are warned about, since CSP can't name them;
+    - a SHA-384 hash for each inline block and import map;
+    - or `'nonce-{nonce}'` with `--nonce`.
+  - The fixed parts are `object-src 'none'`, `base-uri`, `form-action`,
+    `frame-ancestors`, `report-uri` and `report-to` (with a `Reporting-Endpoints` header
+    pointing at the collector under the new `SENTINEL_PUBLIC_URL`), and
+    `upgrade-insecure-requests` when every page is https.
+  - Report-derived sources are added for passive directives only (images, styles, fonts,
+    media, frames, manifests), and only above `min_reports`. A directive created from
+    reports gets `default-src`'s sources, so it doesn't lose `'self'`.
+  - Everything else becomes a candidate with a reason:
+    - script hosts that aren't in the inventory;
+    - `eval`;
+    - inline code outside `style-src`;
+    - `data:` where it isn't safe;
+    - `connect-src`, `form-action` and `worker-src` unless `from_reports=all`;
+    - flagged hosts;
+    - anything below the threshold.
+  - Pending and rejected scripts are listed with what enforcing would do to them.
+  - Pinned third-party scripts served without `integrity` get the value to add.
+  - A warning names any unapproved script that an approved script's host source lets in
+    anyway (a pending tag on the same CDN origin as an approved library).
+- `compare` decides every script on every page against the page's enforced policies
+  (headers plus `<meta>`), its report-only policy, the suggestion and an optional
+  candidate. It tallies approved scripts blocked (breakage) and unapproved ones allowed
+  (gaps), and evaluates the window's reports against the suggestion and the candidate.
+- `checklist` lists 12 ordered steps, each `pass`, `warn`, `fail` or `todo` with its
+  items:
+  - every page scanned;
+  - nothing pending on payment pages (6.4.3);
+  - a policy deployed and reporting;
+  - reports arriving;
+  - deployed policies cover the approved inventory, and block what isn't approved;
+  - script violations explained by the inventory;
+  - nonces that change between scans;
+  - no weak sources;
+  - SRI on pinned scripts;
+  - enforce.
+
+  `ready_to_enforce` is true when nothing fails.
+- API: `GET /v1/sites/{site}/csp/suggestion`, `/csp/compare` and `/csp/checklist`, with
+  typed response models. CLI: `sentinel csp suggest` (text, `--json`, or `--header` for
+  scripts), `csp compare [--candidate …]` and `csp checklist [--fail-if-not-ready]`
+  (exit 6).
+- Found on the fixture shop: its checkout serves a report-only policy with a nonce, but
+  its import map has no nonce. Enforcing that policy would block the approved import map.
+  The fixture also serves the same nonce on every response, which the checklist flags
+  after two scans.
+- CI: the fixture scan smoke step now checks:
+  - the suggested policy and its SRI advice;
+  - that `compare` finds the import map breakage while the suggestion blocks nothing
+    approved;
+  - that `checklist --fail-if-not-ready` exits 6 on exactly those two failures;
+  - that a candidate with the import map's hash clears the checkout.
+- README: a "Build a policy" section with real output, the new endpoints, the setting,
+  the diagram and the layout.
+
+**Tests**
+
+- 922 tests pass locally on Python 3.13 and 3.12, against SQLite and PostgreSQL 16 (119
+  new), with 100% line and branch coverage on 3.13. Ruff and mypy (strict) are clean.
+- New: `test_csp_policy.py` covers parsing and its warnings, every source kind and
+  invalid ones, serialization, fallback lists, URL matching, nonces by digest and the
+  placeholder, `'unsafe-inline'` neutralised, hashes (all three algorithms, base64url,
+  unknown digests), `'strict-dynamic'` and integrity, several policies at once, reported
+  resources, diffs and weaknesses.
+- `test_csp_builder.py` covers suggestions from hand-built contexts (granularity, nonce
+  mode, IPv6 and `;` in URLs, option validation, every reason a report source is left
+  out, `from_reports` modes, page scope), comparisons with breakage, gaps and unknowns,
+  checklists for a new site, a ready site, an enforcing site and a broken one, and a run
+  against a real scan of the fixture servers. That run covers a pinned vendor, a pending
+  tag, a nonce'd inline block, an import map, a flagged finding, ingested reports, and a
+  static nonce that clears after the nonce changes.
+- `test_api_csp_builder.py` and `test_cli_csp_builder.py` cover the endpoints, errors
+  (`404`, `422`), and the CLI's text, JSON and exit codes.
+- The new CI smoke lines were run locally against PostgreSQL 16 first.
+
+**Known limitations (deliberate for now)**
+
+- A `data:` URL in `src` is inventoried as inline code (day 2). The comparison checks it
+  against hash sources, while a browser checks it against `data:`.
+- Scripts that other scripts load at runtime aren't in the inventory until day 11's
+  renderer. Until then they show up only as unexplained script violations in reports, and
+  under `'strict-dynamic'` they can't be judged.
+- Inline event handlers (`onclick=…`) aren't inventoried, so `script-src-attr` isn't
+  suggested.
+- A suggestion is site-wide unless `--page` is given. One `'self'` stands for each page's
+  own origin, so a site with several origins may need a policy per origin.
+
+**Next (day 10):** the worker and alerts. Per-site scan schedules (at most every 7 days
+by default), Postgres advisory locks, retries with backoff, and a transactional outbox with
+HMAC-signed webhooks (Slack-compatible payload).

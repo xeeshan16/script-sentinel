@@ -12,7 +12,7 @@ code runs on your checkout page with your users' trust. script-sentinel keeps an
 every script your pages load, pins what each one should look like, and tells you when one
 changes and whether the change looks like a skimmer.
 
-> **Status: in active development (day 8 of 14).** Scans fetch your pages, inventory every
+> **Status: in active development (day 9 of 14).** Scans fetch your pages, inventory every
 > script they load, download and hash every script body, keep a version history per script,
 > check `integrity` attributes the way a browser does, and snapshot each page's security
 > headers. Every script is approved (with a written justification), rejected or pending,
@@ -29,7 +29,10 @@ changes and whether the change looks like a skimmer.
 > violation groups behind size and per-site rate limits. For volume, reports can be buffered
 > in process and written in batches, or published to Kafka and written by a consumer that
 > counts each report exactly once, and hourly rollups show what is being blocked and
-> whether it is new. See [docs/PLAN.md](docs/PLAN.md)
+> whether it is new. A CSP builder suggests a policy whose script sources come only from
+> the approved inventory, decides every script on every page against the deployed
+> enforced and report-only policies (so it can tell you what switching to enforcement
+> would break), and turns it all into a rollout checklist. See [docs/PLAN.md](docs/PLAN.md)
 > for the roadmap and [docs/PROGRESS.md](docs/PROGRESS.md) for the daily log.
 
 ## Why
@@ -62,7 +65,7 @@ changes and whether the change looks like a skimmer.
 | Skimmer heuristics | Exfiltration sinks (`sendBeacon`, `fetch`, XHR, image pixels, WebSockets, `$.ajax`) and where they send, card-field and form-input collection, cookies and storage, wallet addresses and clipboard swaps, `eval` on decoded text, packers and `_0x` names, injected scripts; literals decoded (`atob`, `fromCharCode`, reversed strings) and joined before the rules run, so hidden hosts count. Verdicts combine signals and only count what a change added; a page's first scan reports a skimmer instead of baselining it; `sentinel inspect FILE` runs offline. Tested on a synthetic corpus of skimmers and benign look-alikes | ✅ day 6 |
 | CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report, CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
-| CSP builder | Policy suggestions from the approved inventory and observed reports | day 9 |
+| CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
 | Worker and alerts | Scheduled scans, advisory locks, transactional outbox, HMAC-signed webhooks | day 10 |
 | Dynamic scripts | Optional headless-browser renderer for runtime-injected scripts | day 11 |
 | Evidence | 6.4.3 / 11.6.1-style exports in JSON and Markdown; optional LLM diff explainer with a deterministic fake | day 12 |
@@ -91,6 +94,9 @@ flowchart LR
     normalize -- buffered --> buffer["In-process buffer<br/>bounded · 503 when full"] --> writer
     normalize -- kafka --> topic[["Kafka topic<br/>keyed by site"]] --> consumer["sentinel csp consume<br/>offsets in the same transaction"] --> writer
     writer --> groups[("CSP violation groups<br/>+ hourly rollups")]
+    store --> builder["CSP builder<br/>suggest · compare · checklist"]
+    groups --> builder
+    findings --> builder
 ```
 
 The data model today:
@@ -1010,6 +1016,138 @@ batching, not as capacity numbers. The first version of this test found direct m
 deadlocking on PostgreSQL under concurrent writes (684 of 2,000 requests failed with
 `500`); writing rows in key order fixed it.
 
+### Build a policy
+
+Once the inventory is approved, `sentinel csp suggest` writes a policy from it. Script
+sources come only from approved scripts, as each page's latest scan saw them: same-origin
+code is `'self'`, third-party code a host source, and each inline block (import maps
+included) its SHA-384. The fixed parts (`object-src 'none'`, `base-uri`, `form-action`,
+`frame-ancestors`) and the reporting endpoint are added around it. On the fixture shop,
+after the authorization steps above:
+
+```console
+$ export SENTINEL_PUBLIC_URL=https://sentinel.example.test
+$ sentinel csp suggest demo --header
+default-src 'self'; script-src 'self' http://127.0.0.1:8001 'sha384-lXDOInm1aF5PqqUrDg5CaId7/zhFcRp49CafOH2uDqHBYq9Cjkh80E/lvWCymFNd' 'sha384-RK3hVJoVsFjKTgJPhBxSJlDBHPPgz5SE/MNDyp0+mICpi5jntkCJ4NKrlLRr2Zge' 'sha384-uSDeh2gpqss7OOrawb/JIij+WBkYw1iTiTHTRtATI9YGIJbSgONtpw8oncp5XGKD'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; report-uri https://sentinel.example.test/v1/reports/csp/demo; report-to csp
+$ sentinel csp suggest demo
+...
+  script-src
+    'self'                                                      inventory  approved: http://127.0.0.1:8000/js/app.js (+1 more)
+    http://127.0.0.1:8001                                       inventory  approved: http://127.0.0.1:8001/analytics/v2/tag.js (+1 more)
+    'sha384-lXDOInm1aF5PqqUrDg5CaId7/zhFcRp49CafOH2uDqHBYq9Cj…  inventory  approved inline script: http://127.0.0.1:8000/checkout.html#inline-1
+    'sha384-RK3hVJoVsFjKTgJPhBxSJlDBHPPgz5SE/MNDyp0+mICpi5jnt…  inventory  approved import map: http://127.0.0.1:8000/checkout.html#inline-2
+    'sha384-uSDeh2gpqss7OOrawb/JIij+WBkYw1iTiTHTRtATI9YGIJbSg…  inventory  approved inline script: http://127.0.0.1:8000/index.html#inline-1
+...
+Pinned but not integrity-checked by the browser; add:
+  http://127.0.0.1:8001/analytics/v2/tag.js
+    integrity="sha384-raygKpbLnYdKgM3/yZTB+rNJEmEUx75tgDCpLy3OMpv6OlnikQK3g4yXoPd2vFCD" crossorigin
+```
+
+Pending and rejected scripts are left out and listed (enforcing the policy blocks them),
+and when a host source that an approved script needs also lets an unapproved one in (a
+pending tag on the same CDN origin as an approved library), a warning says so and
+`--granularity directory` or `url` narrows it. `--page URL` builds a policy for one page,
+such as the checkout, and `--nonce` covers nonce-carrying scripts with `'nonce-{nonce}'`
+for the server to fill in per response.
+
+Reports fill in the directives the inventory knows nothing about. After a few synthetic
+report-only reports about the checkout (six of each):
+
+```console
+$ sentinel csp suggest demo
+...
+  style-src
+    'self'                                                      baseline   copied from default-src
+    'unsafe-inline'                                             reports    6 reports
+  img-src
+    'self'                                                      baseline   copied from default-src
+    https://img.cdn.test                                        reports    6 reports
+...
+Asked for by reports, not included:
+  connect-src  https://api.vendor.test                       6 reports  connect-src can carry data out; include it with from_reports=all
+  script-src   https://cdn.unknown.test                      6 reports  script sources come from the approved inventory only; scan and approve it
+```
+
+Two rules keep the builder from undoing the monitoring: a script host that browsers were
+asked to load but that isn't in the approved inventory is never added (that is exactly
+what a skimmer looks like from the reports), and `connect-src`, `form-action` and
+`worker-src`, which can carry data out, take report-derived sources only with
+`--from-reports all`. A host that a high or critical finding mentions is never added, and
+a source needs `--min-reports` (5) reports in the `--hours` window (168).
+
+`sentinel csp compare` decides every script on every page, as the latest scan saw it,
+against each policy the page serves (its CSP headers and `<meta>` policies, and its
+report-only policy) and against the suggestion. The fixture checkout serves
+`script-src 'self' http://127.0.0.1:8001 'nonce-demo-nonce'` as report-only, and the
+import map carries no nonce:
+
+```console
+$ sentinel csp compare demo
+http://127.0.0.1:8000/checkout.html (scanned 2026-11-29 10:14Z, payment page)
+  enforced:    (none)
+  report-only: script-src 'self' http://127.0.0.1:8001 'nonce-demo-nonce'; report-uri /csp-reports
+  ! report-only: object-src is not 'none': plugins can load script-capable content
+  ! report-only: no base-uri: an injected <base> can redirect relative script URLs
+  status   script                                                   enforced  report-only    suggested
+  approved http://127.0.0.1:8000/checkout.html#inline-1                    -      allowed      allowed
+  approved http://127.0.0.1:8000/checkout.html#inline-2                    -      BLOCKED      allowed
+  approved http://127.0.0.1:8000/js/app.js                                 -      allowed      allowed
+  approved http://127.0.0.1:8001/analytics/v2/tag.js                       -      allowed      allowed
+  approved http://127.0.0.1:8001/payments/v3/elements.js                   -      allowed      allowed
+  approved http://127.0.0.1:8000/js/checkout.mjs                           -      allowed      allowed
+...
+Summary:
+  enforced     0 approved blocked, 0 unapproved allowed, 0 unknown
+  report-only  1 approved blocked, 0 unapproved allowed, 0 unknown
+  suggested    0 approved blocked, 0 unapproved allowed, 0 unknown
+```
+
+Switching that report-only policy to enforcement would have broken the checkout's import
+map. `--candidate "…"` adds any policy as another column, and recent reports are
+evaluated against the suggestion and the candidate too. The evaluator follows CSP Level 3:
+directive fallback (`script-src-elem` → `script-src` → `default-src`), host, scheme,
+port and path matching with the `http:` → `https:` upgrade, `'unsafe-inline'` ignored
+next to a nonce or hash, `'strict-dynamic'` ignoring host sources, integrity metadata
+matched against hash sources, and every policy in a header enforced. Nonces are compared
+through the short digest the scanner keeps, never stored themselves. What stored data
+can't decide (an inline block reported by a browser, a SHA-256 source for a body that
+wasn't kept) is `unknown`, not a guess.
+
+`sentinel csp checklist` turns it into the rollout steps:
+
+```console
+$ sentinel csp checklist demo
+demo: not ready to enforce (6 pass, 3 warn, 2 fail, 1 todo)
+  [PASS] Every page has a successful scan  (inventory.scanned)
+  [PASS] Every script is approved or rejected (PCI DSS 6.4.3)  (inventory.authorized)
+  [PASS] Payment pages serve a report-only (or enforced) policy  (report_only.deployed)
+  [PASS] Deployed policies report violations  (reporting.configured)
+  [WARN] The collector is receiving reports  (reporting.receiving)
+         No report has ever arrived for this site. A quiet policy and a broken report-uri look the same: trigger a test violation to tell them apart.
+  [FAIL] The deployed policies allow every approved script  (policy.covers_inventory)
+         Enforcing would block these approved scripts; the suggestion allows them.
+         - http://127.0.0.1:8000/checkout.html#inline-2
+  [PASS] The deployed policies block scripts nobody approved  (policy.blocks_unapproved)
+  [PASS] Script violations in the window are explained by the inventory  (reports.explained)
+  [FAIL] Nonces change on every response  (inline.nonces_rotate)
+         The same nonce came back in two scans: anyone who reads it once can reuse it, so it protects nothing. Generate a fresh random nonce per response.
+         - http://127.0.0.1:8000/checkout.html
+  [WARN] The deployed policies have no obvious weaknesses  (policy.strict)
+         - http://127.0.0.1:8000/checkout.html: no base-uri: an injected <base> can redirect relative script URLs
+         - http://127.0.0.1:8000/checkout.html: object-src is not 'none': plugins can load script-capable content
+  [WARN] Pinned third-party scripts carry an integrity attribute  (sri.pinned)
+         - http://127.0.0.1:8001/analytics/v2/tag.js integrity=sha384-raygKpbLnYdKgM3/yZTB+rNJEmEUx75tgDCpLy3OMpv6OlnikQK3g4yXoPd2vFCD
+  [TODO] Enforce the policy  (enforce)
+         Fix first: policy.covers_inventory, inline.nonces_rotate
+```
+
+The fixture serves the same nonce on every response, and two scans are enough to see it.
+`--fail-if-not-ready` exits 6 when a step fails, for a deploy pipeline. The same three
+views are `GET /v1/sites/{name}/csp/suggestion`, `/csp/compare` and `/csp/checklist`.
+
+(Output from real runs against PostgreSQL 16. Lines marked `...` are trimmed, and so are
+some of the checklist's detail lines.)
+
 ### The API
 
 Or run the API (interactive docs at `http://127.0.0.1:8080/docs`):
@@ -1101,6 +1239,9 @@ $ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
 | `GET` | `/v1/sites/{name}/csp/violations?directive=…&disposition=…&blocked_host=…&since=…&order=last_seen\|count&limit=50` | Violation groups with totals |
 | `GET` | `/v1/sites/{name}/csp/violations/{id}` | One group, with the violated policy |
 | `GET` | `/v1/sites/{name}/csp/rollups?by=both\|directive\|blocked&hours=24&directive=…&disposition=…&limit=20` | Accepted reports over the last `hours` UTC hours by key, each with its count in the window before and a `new` flag, plus an hourly series |
+| `GET` | `/v1/sites/{name}/csp/suggestion?page=…&granularity=origin\|directory\|url&nonce=…&from_reports=passive\|all\|none&min_reports=5&hours=168&report_uri=…` | A policy from the approved inventory and recent reports: the policy, ready-to-paste headers, each directive's sources with where they came from, excluded scripts, report candidates left out and why, SRI advice, warnings |
+| `GET` | `/v1/sites/{name}/csp/compare?candidate=…` (plus the suggestion's parameters) | Every script on every page decided against the page's enforced and report-only policies, the suggestion and the candidate; per-policy tallies of approved scripts blocked and unapproved ones allowed; reports in the window evaluated against the suggestion and the candidate |
+| `GET` | `/v1/sites/{name}/csp/checklist` (same parameters) | The rollout checklist: each step `pass`, `warn`, `fail` or `todo` with the items behind it, and `ready_to_enforce` |
 | `GET` | `/v1/csp/ingest` | This process's ingest mode; for buffered: pending, flushes, written, dropped, refused, last error; for kafka: messages and reports published, failures |
 
 `PATCH /v1/sites/{name}` also accepts `respect_robots`. The `actor` on authorization and
@@ -1131,6 +1272,7 @@ for now; scheduled background scans arrive with the worker on day 10.
 | `SENTINEL_CSP_FLUSH_REPORTS` | `1000` | Flush as soon as this many reports are waiting |
 | `SENTINEL_CSP_FLUSH_INTERVAL_SECONDS` | `1.0` | Flush at least this often (doubled per failed flush, up to 60 s) |
 | `SENTINEL_CSP_ROLLUP_RETENTION_DAYS` | `62` | Hourly rollups older than this are pruned; comparing a window with the one before needs twice the window |
+| `SENTINEL_PUBLIC_URL` | none | Where browsers reach this service; suggested policies send reports to its collector (`/v1/reports/csp/{site}`) |
 | `SENTINEL_KAFKA_BOOTSTRAP_SERVERS` | none | `host:port[,host:port…]`; required in kafka mode and for `sentinel csp consume` |
 | `SENTINEL_KAFKA_TOPIC` | `sentinel.csp-reports` | Topic for the report queue |
 | `SENTINEL_KAFKA_CONSUMER_GROUP` | `script-sentinel` | Consumer group, and the key the applied offsets are stored under |
@@ -1174,7 +1316,13 @@ the drop reasons, that no query string was stored, the preflight for an allowed 
 foreign origin, `413` and `415`, and a replay through `sentinel csp ingest`. The ingest
 smoke test sends 10,000 reports from `examples/csp_load.py` to a buffered collector and
 checks that every one was written and rolled up, then posts a payload in kafka mode and
-checks that `sentinel csp consume` writes it once and a second run reads nothing.
+checks that `sentinel csp consume` writes it once and a second run reads nothing. Once the
+fixture inventory is authorized, the scan smoke test checks the suggested policy (the
+first-party origin, the CDN, three inline hashes, the reporting endpoint and the SRI
+advice for the pinned analytics tag), that `compare` finds the report-only policy blocking
+the approved import map while the suggestion blocks nothing approved, that `checklist
+--fail-if-not-ready` exits 6 on exactly that and the static nonce, and that a candidate
+with the import map's hash clears the checkout.
 
 The ingest tests use an in-memory broker for the consumer's offset handling (redelivery
 after a failed broker commit, a batch that fails to apply, unreadable messages, separate
@@ -1216,6 +1364,10 @@ src/script_sentinel/
                     message format, in-memory broker
   kafka.py          aiokafka publisher and subscriber (optional dependency)
   ratelimit.py      per-site token bucket for the report collector
+  csp_policy.py     CSP Level 3 as data: parsing, serializing, source matching, script and
+                    resource checks, policy diffs and weaknesses
+  csp_builder.py    the policy suggestion, the per-script comparison and the rollout
+                    checklist
 examples/
   serve.py          serves the fixture shop and its CDN on two local origins
   fixture-site/     synthetic shop for the quick start and CI

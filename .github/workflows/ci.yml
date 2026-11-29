@@ -258,6 +258,40 @@ jobs:
               done
           .venv/bin/sentinel scan run demo --fail-on-unauthorized --json \
             | jq -e '.authorization == {"approved": 7, "pending": 0, "rejected": 0}'
+          # The CSP builder: script sources only from the approved inventory, inline blocks
+          # (the import map too) by hash, and the pinned analytics tag gets SRI advice.
+          export SENTINEL_PUBLIC_URL=https://sentinel.example.test
+          suggestion=$(mktemp)
+          .venv/bin/sentinel csp suggest demo --json > "$suggestion"
+          jq -e '(.policy | startswith("default-src '"'"'self'"'"'; script-src '"'"'self'"'"' http://127.0.0.1:8001 '"'"'sha384-"))
+                 and ([.directives[] | select(.name == "script-src") | .sources[]
+                       | select(.source | startswith("'"'"'sha384-"))] | length) == 3
+                 and .headers["Reporting-Endpoints"] == "csp=\"https://sentinel.example.test/v1/reports/csp/demo\""
+                 and (.sri | map(.locator)) == ["http://127.0.0.1:8001/analytics/v2/tag.js"]
+                 and .excluded == [] and .warnings == []' "$suggestion"
+          # The checkout's report-only policy would block the approved import map (it has
+          # no nonce) if it were enforced; the suggestion allows every approved script.
+          .venv/bin/sentinel csp compare demo --json \
+            | jq -e '.summary.report_only.approved_blocked == ["http://127.0.0.1:8000/checkout.html#inline-2"]
+                     and .summary.suggested.approved_blocked == []
+                     and .summary.suggested.unapproved_allowed == []'
+          # Not ready: that breakage, and a nonce that is the same on every response.
+          set +e
+          .venv/bin/sentinel csp checklist demo --fail-if-not-ready > /dev/null
+          test $? -eq 6
+          set -e
+          .venv/bin/sentinel csp checklist demo --json \
+            | jq -e '[.steps[] | select(.status == "fail") | .id]
+                     == ["policy.covers_inventory", "inline.nonces_rotate"]'
+          # The deployed policy plus the import map's hash no longer blocks anything on the
+          # checkout.
+          hash=$(jq -r '.directives[] | select(.name == "script-src") | .sources[]
+                        | select(.detail[0] | test("import map")) | .source' "$suggestion")
+          .venv/bin/sentinel csp compare demo --json \
+            --candidate "script-src 'self' http://127.0.0.1:8001 'nonce-demo-nonce' $hash" \
+            | jq -e '[.pages[] | select(.url | endswith("/checkout.html")) | .scripts[]
+                     | select(.outcomes.candidate.outcome != "allowed")] == []'
+          unset SENTINEL_PUBLIC_URL
           # The vendor ships a new analytics tag: a new version of the same script, which the
           # pinning policy sends back to review, and the gate fails again.
           echo 'queue.push(["ping"]);' >> examples/fixture-cdn/analytics/v2/tag.js
