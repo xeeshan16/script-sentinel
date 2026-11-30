@@ -11,7 +11,9 @@ from script_sentinel import __version__
 
 if TYPE_CHECKING:
     from script_sentinel.fetch import FetchLimits
+    from script_sentinel.schedule import RetryPolicy
     from script_sentinel.violations import IngestLimits
+    from script_sentinel.webhooks import DeliveryPolicy
 
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://sentinel:sentinel@localhost:5432/sentinel"
 
@@ -146,6 +148,43 @@ class Settings(BaseSettings):
         description="How long a request waits for the broker before answering 503.",
     )
 
+    worker_poll_seconds: float = Field(
+        default=30.0, gt=0, le=3600, description="How often the worker looks for due work."
+    )
+    worker_scan_concurrency: int = Field(
+        default=2, ge=1, le=64, description="Sites one worker scans at once."
+    )
+    scan_retry_base_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        le=86_400,
+        description="First wait after a scheduled scan fails; doubles per failure.",
+    )
+    scan_retry_max_seconds: float = Field(
+        default=6 * 3600.0,
+        gt=0,
+        le=MAX_SCAN_INTERVAL_HOURS * 3600,
+        description="Longest wait between retries (never longer than the site's interval).",
+    )
+    scan_failure_alert_after: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        description="Failed scheduled scans in a row before a scan.failed alert.",
+    )
+    webhook_timeout_seconds: float = Field(
+        default=10.0, gt=0, le=120, description="Deadline for one webhook request."
+    )
+    webhook_max_attempts: int = Field(
+        default=8, ge=1, le=100, description="Attempts before a delivery is marked failed."
+    )
+    webhook_retry_base_seconds: float = Field(
+        default=30.0, gt=0, le=86_400, description="First wait after a failed delivery."
+    )
+    webhook_retry_max_seconds: float = Field(
+        default=3600.0, gt=0, le=7 * 86_400, description="Longest wait between deliveries."
+    )
+
     @model_validator(mode="after")
     def _consistent(self) -> Settings:
         if self.csp_burst < self.csp_max_reports_per_request:
@@ -160,6 +199,12 @@ class Settings(BaseSettings):
                 "csp_buffer_max_reports must be at least csp_flush_reports and "
                 "csp_max_reports_per_request"
             )
+        if self.scan_retry_max_seconds < self.scan_retry_base_seconds:
+            raise ValueError("scan_retry_max_seconds must be at least scan_retry_base_seconds")
+        if self.webhook_retry_max_seconds < self.webhook_retry_base_seconds:
+            raise ValueError(
+                "webhook_retry_max_seconds must be at least webhook_retry_base_seconds"
+            )
         if self.csp_ingest_mode == "kafka" and not self.kafka_bootstrap_servers:
             raise ValueError("csp_ingest_mode=kafka needs kafka_bootstrap_servers")
         return self
@@ -170,6 +215,24 @@ class Settings(BaseSettings):
         return IngestLimits(
             max_reports=self.csp_max_reports_per_request,
             max_groups=self.csp_max_groups_per_site,
+        )
+
+    def retry_policy(self) -> RetryPolicy:
+        from script_sentinel.schedule import RetryPolicy
+
+        return RetryPolicy(
+            base_seconds=self.scan_retry_base_seconds,
+            max_seconds=self.scan_retry_max_seconds,
+            alert_after=self.scan_failure_alert_after,
+        )
+
+    def delivery_policy(self) -> DeliveryPolicy:
+        from script_sentinel.webhooks import DeliveryPolicy
+
+        return DeliveryPolicy(
+            max_attempts=self.webhook_max_attempts,
+            base_seconds=self.webhook_retry_base_seconds,
+            max_seconds=self.webhook_retry_max_seconds,
         )
 
     def fetch_limits(self) -> FetchLimits:

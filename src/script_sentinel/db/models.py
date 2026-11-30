@@ -28,6 +28,16 @@
 * An **ingest offset** is how far the Kafka consumer has applied a partition of the report
   topic. It is written in the same transaction as the counts, so a redelivered message is
   recognised and not counted twice.
+* A **scan schedule** is when the worker scans a site next, and how its recent attempts
+  went: consecutive failures back off exponentially, and a site whose retries run out
+  raises an alert once per failure streak.
+* A **webhook** is an endpoint alerts are posted to, signed with HMAC-SHA256: for every
+  site or one, for some event types, from a minimum severity, as JSON or a Slack-compatible
+  message.
+* An **outbox event** is an alert, written in the same transaction as what caused it (a
+  scan's findings, a failing schedule), with one **webhook delivery** per subscribed
+  endpoint. The worker posts deliveries with retries, so an alert is never lost to a crash
+  between committing a scan and sending a message, nor sent for a scan that rolled back.
 * A **scan** is one pass over a site's pages. Each page it fetched gets a **page
   snapshot** (what happened and when), and each script found on that page gets a **script
   observation** with the attributes it had at that moment. Snapshots are kept even after a
@@ -58,6 +68,7 @@ from sqlalchemy import (
     TypeDecorator,
     UniqueConstraint,
     Uuid,
+    false,
     text,
     true,
 )
@@ -223,6 +234,24 @@ class CspBlockedKind(enum.StrEnum):
     SCHEME = "scheme"  # data:, blob:, … (the scheme only)
     NONE = "none"  # the browser sent nothing
     OTHER = "other"  # anything else, truncated
+
+
+class EventKind(enum.StrEnum):
+    FINDINGS_RAISED = "findings.raised"  # a scan raised findings
+    SCAN_FAILED = "scan.failed"  # scheduled scans of a site keep failing
+    SCAN_RECOVERED = "scan.recovered"  # a site whose scans were failing scanned again
+    WEBHOOK_TEST = "webhook.test"  # sent on request to check an endpoint
+
+
+class WebhookFormat(enum.StrEnum):
+    JSON = "json"  # the event as JSON, with a ready-made ``text`` line
+    SLACK = "slack"  # ``text`` and ``blocks`` only, for a Slack incoming webhook
+
+
+class DeliveryStatus(enum.StrEnum):
+    PENDING = "pending"  # waiting for its first or next attempt
+    DELIVERED = "delivered"  # the endpoint answered 2xx
+    FAILED = "failed"  # out of attempts, or refused for good (a 4xx other than 408/429)
 
 
 def _enum(cls: type[enum.StrEnum], name: str, length: int = 16) -> Enum:
@@ -716,6 +745,118 @@ class IngestOffset(Base):
     partition: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     next_offset: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class ScanSchedule(Base):
+    """When the worker scans a site next, and how its recent attempts went.
+
+    A row appears with a site's first scan (by any trigger); a site without one is due at
+    once. ``last_success_at`` is the start of the last scan that inventoried a page, which
+    is what PCI DSS 11.6.1's seven days are measured from. ``failure_alerted`` makes the
+    ``scan.failed`` alert fire once per streak of failures.
+    """
+
+    __tablename__ = "scan_schedules"
+    __table_args__ = (
+        Index("ix_scan_schedules_next_run_at", "next_run_at"),
+        CheckConstraint("consecutive_failures >= 0", name="ck_scan_schedules_consecutive_failures"),
+    )
+
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
+    next_run_at: Mapped[datetime]
+    paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    last_attempt_at: Mapped[datetime | None]
+    last_success_at: Mapped[datetime | None]
+    last_scan_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("scans.id", ondelete="SET NULL")
+    )
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(Text)
+    failure_alerted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class Webhook(Base):
+    """An endpoint alerts are posted to. ``site_id`` NULL means every site.
+
+    ``secret`` is the HMAC key in the Standard Webhooks ``whsec_<base64>`` form. It is
+    shown once, when the webhook is created, and only its prefix afterwards.
+    """
+
+    __tablename__ = "webhooks"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
+    url: Mapped[str] = mapped_column(String(2048))
+    secret: Mapped[str] = mapped_column(String(128))
+    events: Mapped[list[str]]
+    min_severity: Mapped[Severity] = mapped_column(_enum(Severity, "severity"))
+    format: Mapped[WebhookFormat] = mapped_column(_enum(WebhookFormat, "webhook_format"))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class OutboxEvent(Base):
+    """An alert, written in the transaction that caused it. Rows are only inserted.
+
+    ``dedupe_key`` makes enqueueing idempotent (``findings.raised:<scan id>``), and
+    ``data`` holds everything a message needs, so it can be rendered after the scan, the
+    findings or the site are gone.
+    """
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (Index("ix_outbox_events_site_created", "site_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
+    kind: Mapped[EventKind] = mapped_column(_enum(EventKind, "event_kind", 32))
+    severity: Mapped[Severity] = mapped_column(_enum(Severity, "severity"))
+    dedupe_key: Mapped[str] = mapped_column(String(160), unique=True)
+    summary: Mapped[str] = mapped_column(String(512))
+    data: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    deliveries: Mapped[list[WebhookDelivery]] = relationship(
+        back_populates="event", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class WebhookDelivery(Base):
+    """One event on its way to one webhook: attempts so far and when to try next.
+
+    While an attempt is in flight ``next_attempt_at`` is pushed out by a lease, so another
+    dispatcher (or this one after a crash) only picks the delivery up again once the lease
+    has run out: delivery is at least once, and receivers dedupe on ``webhook-id``.
+    """
+
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        UniqueConstraint("event_id", "webhook_id", name="uq_webhook_deliveries_event_webhook"),
+        Index("ix_webhook_deliveries_status_next", "status", "next_attempt_at"),
+        Index("ix_webhook_deliveries_webhook_id", "webhook_id"),
+        CheckConstraint("attempts >= 0", name="ck_webhook_deliveries_attempts"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("outbox_events.id", ondelete="CASCADE"))
+    webhook_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("webhooks.id", ondelete="CASCADE"))
+    status: Mapped[DeliveryStatus] = mapped_column(
+        _enum(DeliveryStatus, "delivery_status"), default=DeliveryStatus.PENDING
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(default=utcnow)
+    last_attempt_at: Mapped[datetime | None]
+    last_status_code: Mapped[int | None] = mapped_column(Integer)
+    last_error: Mapped[str | None] = mapped_column(String(1024))
+    delivered_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    event: Mapped[OutboxEvent] = relationship(back_populates="deliveries")
+    webhook: Mapped[Webhook] = relationship()
 
 
 def sri_from_sha384_hex(hex_digest: str) -> str:

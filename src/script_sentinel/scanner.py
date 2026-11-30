@@ -23,7 +23,9 @@ recording, the status of every script the scan saw is re-evaluated (see
 :mod:`script_sentinel.authorization`); status changes go to the audit trail, and each
 observation keeps the status its script had when the scan finished. Finally each script
 is compared with what it served last time, and new scripts and changed bodies become
-findings (see :mod:`script_sentinel.findings`).
+findings (see :mod:`script_sentinel.findings`). In the same transaction the findings are
+queued as one alert in the outbox (:mod:`script_sentinel.outbox`), and a scan that
+inventoried a page moves the site's schedule (:mod:`script_sentinel.schedule`).
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from script_sentinel import audit, authorization, findings
+from script_sentinel import audit, authorization, findings, outbox, schedule
 from script_sentinel.changes import KnownBlock, SeenBlock, match_inline_blocks
 from script_sentinel.db.models import (
     AuthorizationStatus,
@@ -468,6 +470,9 @@ async def record_scan(
     scan.findings_new = len(raised)
     scan.finished_at = clock()
     await session.flush()
+    # Alerts and the schedule move in the scan's own transaction (the outbox pattern).
+    await outbox.findings_raised(session, site, scan, raised, clock=clock)
+    await schedule.note_scan(session, site, scan, clock=clock)
     return scan
 
 

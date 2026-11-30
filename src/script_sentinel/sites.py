@@ -12,13 +12,14 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from script_sentinel.config import MAX_SCAN_INTERVAL_HOURS
-from script_sentinel.db.models import Page, Site
+from script_sentinel.db.models import Page, ScanSchedule, Site
 from script_sentinel.origins import (
     InvalidUrlError,
     is_allowed,
@@ -146,10 +147,18 @@ async def update_site(
         site.allowed_origins = origins
     if scan_interval_hours is not None:
         site.scan_interval_hours = validate_scan_interval(scan_interval_hours)
+        await _reschedule(session, site)
     if respect_robots is not None:
         site.respect_robots = respect_robots
     await session.flush()
     return site
+
+
+async def _reschedule(session: AsyncSession, site: Site) -> None:
+    """A new interval applies from the last successful scan (not while backing off)."""
+    row = await session.get(ScanSchedule, site.id)
+    if row is not None and row.last_success_at is not None and row.consecutive_failures == 0:
+        row.next_run_at = row.last_success_at + timedelta(hours=site.scan_interval_hours)
 
 
 async def delete_site(session: AsyncSession, name: str) -> None:
