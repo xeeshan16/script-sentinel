@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from script_sentinel import __version__
+from script_sentinel.api import alerts as alerts_api
 from script_sentinel.api import authorization as authorization_api
 from script_sentinel.api import csp as csp_api
 from script_sentinel.api import findings as findings_api
@@ -129,4 +130,5 @@ def create_app(
     app.include_router(authorization_api.router)
     app.include_router(findings_api.router)
     app.include_router(csp_api.router)
+    app.include_router(alerts_api.router)
     return app

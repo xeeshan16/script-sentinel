@@ -10,7 +10,7 @@ import signal as os_signal
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -25,10 +25,13 @@ from script_sentinel import (
     csp_policy,
     findings,
     heuristics,
+    outbox,
     scanner,
+    schedule,
     sites,
     versions,
     violations,
+    webhooks,
 )
 from script_sentinel.changes import severity_at_least
 from script_sentinel.config import Settings
@@ -41,9 +44,12 @@ from script_sentinel.db.models import (
     ChangePolicy,
     CspDisposition,
     CspViolation,
+    DeliveryStatus,
+    EventKind,
     Finding,
     FindingKind,
     FindingStatus,
+    OutboxEvent,
     PageSnapshot,
     Policy,
     PolicyKind,
@@ -58,6 +64,9 @@ from script_sentinel.db.models import (
     Severity,
     SnapshotOutcome,
     SriStatus,
+    Webhook,
+    WebhookDelivery,
+    WebhookFormat,
     utcnow,
 )
 from script_sentinel.diff import Hunk, render_hunks
@@ -65,6 +74,7 @@ from script_sentinel.diff import render as render_diff
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.headers import describe as describe_headers
 from script_sentinel.ingest import ConsumeStats, ReportConsumer, Subscriber
+from script_sentinel.worker import TickStats, build_worker
 
 app = typer.Typer(
     help="script-sentinel: integrity monitoring for the third-party scripts your pages load.",
@@ -2302,3 +2312,478 @@ def csp_checklist(
                 typer.echo(f"         - {item}")
     if fail_if_not_ready and not result.ready_to_enforce:
         raise typer.Exit(code=EXIT_NOT_READY)
+
+
+# --- The worker, schedules and alerts --------------------------------------------------------
+
+schedule_app = typer.Typer(
+    help="See when each site is scanned next, and pause, resume or hurry its schedule.",
+    no_args_is_help=True,
+)
+app.add_typer(schedule_app, name="schedule")
+webhooks_app = typer.Typer(
+    help="Register HMAC-signed webhooks (JSON or Slack-compatible) and follow their deliveries.",
+    no_args_is_help=True,
+)
+app.add_typer(webhooks_app, name="webhooks")
+alerts_app = typer.Typer(help="List the alerts the outbox raised.", no_args_is_help=True)
+app.add_typer(alerts_app, name="alerts")
+
+
+def _ts(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _schedule_json(view: schedule.ScheduleView) -> dict[str, Any]:
+    return {
+        "site": view.site,
+        "interval_hours": view.interval_hours,
+        "next_run_at": _ts(view.next_run_at),
+        "paused": view.paused,
+        "last_attempt_at": _ts(view.last_attempt_at),
+        "last_success_at": _ts(view.last_success_at),
+        "last_scan_id": str(view.last_scan_id) if view.last_scan_id else None,
+        "consecutive_failures": view.consecutive_failures,
+        "last_error": view.last_error,
+        "has_pages": view.has_pages,
+        "overdue": view.overdue,
+    }
+
+
+def _schedule_line(view: schedule.ScheduleView) -> None:
+    if not view.has_pages:
+        when = "no pages"
+    elif view.paused:
+        when = "paused"
+    elif view.next_run_at is None:
+        when = "due now (never scanned)"
+    else:
+        when = f"next {view.next_run_at:%Y-%m-%d %H:%M}Z"
+    last = f"{view.last_success_at:%Y-%m-%d %H:%M}Z" if view.last_success_at else "never"
+    flags = []
+    if view.consecutive_failures:
+        flags.append(f"{view.consecutive_failures} failed in a row")
+    if view.overdue:
+        flags.append("OVERDUE: no successful scan in 7 days")
+    typer.echo(
+        f"{view.site:<24} every {view.interval_hours:>3}h  {when:<26} last ok {last}"
+        + (f"  [{'; '.join(flags)}]" if flags else "")
+    )
+    if view.last_error:
+        typer.echo(f"    last error: {_shorten(view.last_error, 100)}")
+
+
+@schedule_app.command("list")
+def schedule_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Every site's schedule: next run, last successful scan, failures, 7-day compliance."""
+
+    async def work(session: AsyncSession) -> list[schedule.ScheduleView]:
+        return await schedule.list_schedules(session)
+
+    views = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps([_schedule_json(v) for v in views], indent=2))
+        return
+    if not views:
+        typer.echo("no sites; add one with: sentinel sites add --help")
+    for view in views:
+        _schedule_line(view)
+
+
+def _schedule_change(
+    url: str | None,
+    as_json: bool,
+    change: Callable[[AsyncSession], Awaitable[schedule.ScheduleView]],
+) -> None:
+    view = _run(url, change)
+    if as_json:
+        typer.echo(json.dumps(_schedule_json(view), indent=2))
+    else:
+        _schedule_line(view)
+
+
+@schedule_app.command("pause")
+def schedule_pause(site: str, as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Stop scheduled scans of SITE (manual scans still run)."""
+    _schedule_change(url, as_json, lambda s: schedule.set_paused(s, site, True))
+
+
+@schedule_app.command("resume")
+def schedule_resume(site: str, as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Resume scheduled scans of SITE."""
+    _schedule_change(url, as_json, lambda s: schedule.set_paused(s, site, False))
+
+
+@schedule_app.command("run-now")
+def schedule_run_now(site: str, as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Make SITE due on the worker's next poll (and resume it if paused)."""
+    _schedule_change(url, as_json, lambda s: schedule.run_now(s, site))
+
+
+def _webhook_json(hook: Webhook, site_name: str | None, *, secret: bool = False) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": str(hook.id),
+        "name": hook.name,
+        "site": site_name,
+        "url": hook.url,
+        "events": list(hook.events),
+        "min_severity": hook.min_severity.value,
+        "format": hook.format.value,
+        "enabled": hook.enabled,
+        "secret_hint": webhooks.secret_hint(hook.secret),
+        "created_at": hook.created_at.isoformat(),
+    }
+    if secret:
+        out["secret"] = hook.secret
+    return out
+
+
+def _webhook_line(hook: Webhook, site_name: str | None) -> None:
+    state = "enabled" if hook.enabled else "disabled"
+    typer.echo(
+        f"{hook.name:<20} {state:<8} {hook.format.value:<5} >= {hook.min_severity.value:<8} "
+        f"{site_name or '(all sites)'}  {hook.url}"
+    )
+    typer.echo(f"    events: {', '.join(hook.events)}  secret: {webhooks.secret_hint(hook.secret)}")
+
+
+EventsOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--event",
+        help="Event to send (repeatable): findings.raised, scan.failed, scan.recovered. "
+        "Defaults to all of them.",
+    ),
+]
+MinSeverityOption = Annotated[
+    Severity | None,
+    typer.Option(
+        "--min-severity",
+        help="Only events at least this severe (default medium).",
+        case_sensitive=False,
+    ),
+]
+FormatOption = Annotated[
+    WebhookFormat | None,
+    typer.Option(
+        "--format", help="json, or slack for a Slack incoming webhook.", case_sensitive=False
+    ),
+]
+
+
+@webhooks_app.command("add")
+def webhooks_add(
+    name: str,
+    target: Annotated[str, typer.Argument(metavar="URL", help="Where alerts are posted.")],
+    site: Annotated[
+        str | None, typer.Option("--site", help="Only this site's alerts (default: all).")
+    ] = None,
+    events: EventsOption = None,
+    min_severity: MinSeverityOption = None,
+    fmt: FormatOption = None,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Register a webhook and print its signing secret (shown only this once)."""
+
+    async def work(session: AsyncSession) -> Webhook:
+        return await webhooks.create_webhook(
+            session,
+            name=name,
+            url=target,
+            site_name=site,
+            events=events or webhooks.DEFAULT_EVENTS,
+            min_severity=min_severity or Severity.MEDIUM,
+            fmt=fmt or WebhookFormat.JSON,
+        )
+
+    hook = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps(_webhook_json(hook, site, secret=True), indent=2))
+        return
+    _webhook_line(hook, site)
+    typer.echo(f"secret (store it now; it is not shown again): {hook.secret}")
+
+
+@webhooks_app.command("list")
+def webhooks_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """List webhooks (secrets are shown as a prefix only)."""
+
+    async def work(session: AsyncSession) -> tuple[list[Webhook], dict[uuid.UUID, str]]:
+        hooks = await webhooks.list_webhooks(session)
+        return hooks, await webhooks.site_names(session, hooks)
+
+    hooks, names = _run(url, work)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                [_webhook_json(h, names.get(h.site_id) if h.site_id else None) for h in hooks],
+                indent=2,
+            )
+        )
+        return
+    if not hooks:
+        typer.echo("no webhooks; add one with: sentinel webhooks add NAME URL")
+    for hook in hooks:
+        _webhook_line(hook, names.get(hook.site_id) if hook.site_id else None)
+
+
+@webhooks_app.command("update")
+def webhooks_update(
+    name: str,
+    target: Annotated[str | None, typer.Option("--endpoint", help="A new endpoint URL.")] = None,
+    events: EventsOption = None,
+    min_severity: MinSeverityOption = None,
+    fmt: FormatOption = None,
+    enabled: Annotated[
+        bool | None, typer.Option("--enable/--disable", help="Turn deliveries on or off.")
+    ] = None,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Change a webhook. A disabled webhook keeps its pending deliveries for later."""
+
+    async def work(session: AsyncSession) -> tuple[Webhook, str | None]:
+        hook = await webhooks.update_webhook(
+            session,
+            name,
+            url=target,
+            events=events,
+            min_severity=min_severity,
+            fmt=fmt,
+            enabled=enabled,
+        )
+        names = await webhooks.site_names(session, [hook])
+        return hook, names.get(hook.site_id) if hook.site_id else None
+
+    hook, site_name = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps(_webhook_json(hook, site_name), indent=2))
+    else:
+        _webhook_line(hook, site_name)
+
+
+@webhooks_app.command("rotate-secret")
+def webhooks_rotate_secret(name: str, url: DatabaseURL = None) -> None:
+    """Replace a webhook's secret and print the new one (shown only this once)."""
+
+    async def work(session: AsyncSession) -> Webhook:
+        return await webhooks.rotate_secret(session, name)
+
+    hook = _run(url, work)
+    typer.echo(f"new secret for {hook.name} (store it now; it is not shown again): {hook.secret}")
+
+
+@webhooks_app.command("remove")
+def webhooks_remove(name: str, url: DatabaseURL = None) -> None:
+    """Remove a webhook and its deliveries (the alerts stay)."""
+
+    async def work(session: AsyncSession) -> None:
+        await webhooks.delete_webhook(session, name)
+
+    _run(url, work)
+    typer.echo(f"removed webhook {name}")
+
+
+@webhooks_app.command("test")
+def webhooks_test(name: str, as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Queue a test message for one webhook; the worker sends it on its next poll."""
+
+    async def work(session: AsyncSession) -> OutboxEvent:
+        return await webhooks.send_test(session, name)
+
+    event = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps({"event_id": str(event.id), "webhook": name}, indent=2))
+    else:
+        typer.echo(f"queued test event {event.id} for {name}")
+
+
+def _delivery_json(delivery: WebhookDelivery) -> dict[str, Any]:
+    return {
+        "id": str(delivery.id),
+        "webhook": delivery.webhook.name,
+        "event_id": str(delivery.event_id),
+        "event": delivery.event.kind.value,
+        "summary": delivery.event.summary,
+        "status": delivery.status.value,
+        "attempts": delivery.attempts,
+        "next_attempt_at": _ts(delivery.next_attempt_at)
+        if delivery.status is DeliveryStatus.PENDING
+        else None,
+        "last_attempt_at": _ts(delivery.last_attempt_at),
+        "last_status_code": delivery.last_status_code,
+        "last_error": delivery.last_error,
+        "delivered_at": _ts(delivery.delivered_at),
+        "created_at": delivery.created_at.isoformat(),
+    }
+
+
+@webhooks_app.command("deliveries")
+def webhooks_deliveries(
+    name: Annotated[str | None, typer.Argument(help="Only this webhook's deliveries.")] = None,
+    status: Annotated[
+        DeliveryStatus | None,
+        typer.Option(help="pending, delivered or failed.", case_sensitive=False),
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500, help="How many deliveries.")] = 50,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """List webhook deliveries, newest first."""
+
+    async def work(session: AsyncSession) -> list[WebhookDelivery]:
+        return await webhooks.list_deliveries(session, name, status=status, limit=limit)
+
+    rows = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps([_delivery_json(d) for d in rows], indent=2))
+        return
+    if not rows:
+        typer.echo("no deliveries")
+    for d in rows:
+        code = f" HTTP {d.last_status_code}" if d.last_status_code else ""
+        error = f" ({d.last_error})" if d.last_error and not d.last_status_code else ""
+        typer.echo(
+            f"{d.created_at:%Y-%m-%d %H:%M:%S}Z  {d.status.value:<9} {d.webhook.name:<16} "
+            f"{d.event.kind.value:<16} attempts {d.attempts}{code}{error}  {d.id}"
+        )
+
+
+@webhooks_app.command("retry")
+def webhooks_retry(
+    delivery_id: Annotated[str, typer.Argument(metavar="DELIVERY_ID")],
+    url: DatabaseURL = None,
+) -> None:
+    """Send a failed delivery again on the worker's next poll."""
+    try:
+        parsed = uuid.UUID(delivery_id)
+    except ValueError:
+        typer.secho(f"error: {delivery_id!r} is not a delivery id", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+
+    async def work(session: AsyncSession) -> WebhookDelivery:
+        return await webhooks.retry_delivery(session, parsed)
+
+    _run(url, work)
+    typer.echo(f"delivery {parsed} queued again")
+
+
+def _event_out(event: OutboxEvent, deliveries: int) -> dict[str, Any]:
+    return {
+        "id": str(event.id),
+        "kind": event.kind.value,
+        "site": event.data.get("site"),
+        "severity": event.severity.value,
+        "summary": event.summary,
+        "data": event.data,
+        "deliveries": deliveries,
+        "created_at": event.created_at.isoformat(),
+    }
+
+
+@alerts_app.command("list")
+def alerts_list(
+    site: Annotated[str | None, typer.Option("--site", help="Only this site's alerts.")] = None,
+    kind: Annotated[
+        EventKind | None, typer.Option("--kind", help="Only alerts of this kind.")
+    ] = None,
+    limit: Annotated[int, typer.Option(min=1, max=500, help="How many alerts.")] = 50,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """List alerts, newest first, with how many webhooks each went to."""
+
+    async def work(session: AsyncSession) -> list[tuple[OutboxEvent, int]]:
+        site_id = (await sites.get_site(session, site)).id if site else None
+        events = await outbox.list_events(session, site_id, kind=kind, limit=limit)
+        counts = await outbox.delivery_counts(session, [e.id for e in events])
+        return [(e, counts.get(e.id, 0)) for e in events]
+
+    rows = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps([_event_out(e, n) for e, n in rows], indent=2))
+        return
+    if not rows:
+        typer.echo("no alerts")
+    for event, n in rows:
+        typer.echo(
+            f"{event.created_at:%Y-%m-%d %H:%M:%S}Z  {event.severity.value:<8} "
+            f"{event.kind.value:<16} {event.summary}  (to {n} webhook{'s' if n != 1 else ''})"
+        )
+
+
+def _print_tick(stats: TickStats, *, as_json: bool) -> None:
+    """One worker tick: a JSON line, or a line per site scanned plus the deliveries."""
+    if as_json:
+        typer.echo(json.dumps(stats.to_dict()))
+        return
+    for run in stats.scans:
+        if run.outcome in ("skipped", "locked"):
+            continue
+        detail = (
+            f"{run.status.value if run.status else ''} scan {run.scan_id}, "
+            f"{run.findings} finding{'s' if run.findings != 1 else ''}"
+            if run.scan_id
+            else ""
+        )
+        typer.echo(
+            f"{run.site}: {run.outcome}"
+            + (f" ({detail})" if detail else "")
+            + (f": {_shorten(run.error, 120)}" if run.error else "")
+        )
+    d = stats.deliveries
+    if d.claimed:
+        typer.echo(f"webhooks: {d.delivered} delivered, {d.retrying} to retry, {d.failed} failed")
+
+
+@app.command("worker")
+def worker_run(
+    once: Annotated[
+        bool, typer.Option("--once", help="Run one tick (due scans, then deliveries) and exit.")
+    ] = False,
+    poll: Annotated[
+        float | None,
+        typer.Option(
+            "--poll",
+            min=0.1,
+            help="Seconds between ticks. Defaults to SENTINEL_WORKER_POLL_SECONDS.",
+        ),
+    ] = None,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Run scheduled scans and deliver webhooks until interrupted (or once with --once).
+
+    Several workers can share one PostgreSQL database: advisory locks keep two from
+    scanning the same site, and deliveries are claimed with SKIP LOCKED.
+    """
+    settings = Settings()
+
+    async def main() -> None:
+        engine = make_engine(_url(url), pool_pre_ping=True)
+        worker = build_worker(settings, engine)
+        try:
+            if once:
+                _print_tick(await worker.tick(), as_json=as_json)
+                return
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (os_signal.SIGINT, os_signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(sig, stop.set)
+            try:
+                await worker.run(
+                    stop=stop,
+                    poll_seconds=poll or settings.worker_poll_seconds,
+                    on_tick=lambda stats: _print_tick(stats, as_json=as_json),
+                )
+            finally:
+                for sig in (os_signal.SIGINT, os_signal.SIGTERM):
+                    with contextlib.suppress(NotImplementedError, RuntimeError):
+                        loop.remove_signal_handler(sig)
+        finally:
+            await worker.aclose()
+            await engine.dispose()
+
+    asyncio.run(main())

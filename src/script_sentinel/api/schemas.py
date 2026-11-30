@@ -19,8 +19,11 @@ from script_sentinel.db.models import (
     CspReportFormat,
     CspViolation,
     Decision,
+    DeliveryStatus,
+    EventKind,
     Finding,
     FindingStatus,
+    OutboxEvent,
     Policy,
     PolicyKind,
     ScanStatus,
@@ -32,6 +35,8 @@ from script_sentinel.db.models import (
     Severity,
     SnapshotOutcome,
     SriStatus,
+    WebhookDelivery,
+    WebhookFormat,
 )
 
 
@@ -801,3 +806,146 @@ class CspChecklistOut(BaseModel):
     ready_to_enforce: bool = Field(description="No step fails.")
     counts: dict[str, int]
     steps: list[CspStepOut]
+
+
+# --- Schedules, webhooks and alerts ---------------------------------------------------------
+
+
+class ScheduleOut(BaseModel):
+    site: str
+    interval_hours: int
+    next_run_at: datetime | None = Field(description="null: never scanned, due now.")
+    paused: bool
+    last_attempt_at: datetime | None
+    last_success_at: datetime | None
+    last_scan_id: uuid.UUID | None
+    consecutive_failures: int
+    last_error: str | None
+    has_pages: bool
+    overdue: bool = Field(
+        description="No successful scan in the last 7 days (PCI DSS 11.6.1), counted from "
+        "the site's creation before its first scan."
+    )
+
+
+class ScheduleList(BaseModel):
+    schedules: list[ScheduleOut]
+
+
+class WebhookCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64, examples=["ops-slack"])
+    url: str = Field(min_length=1, max_length=2048, examples=["https://hooks.example.com/x"])
+    site: str | None = Field(default=None, description="Only this site's alerts.")
+    events: list[str] | None = Field(
+        default=None,
+        description="findings.raised, scan.failed and/or scan.recovered (default: all).",
+    )
+    min_severity: Severity | None = Field(default=None, description="Default: medium.")
+    format: WebhookFormat | None = Field(default=None, description="json (default) or slack.")
+
+
+class WebhookUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+    events: list[str] | None = None
+    min_severity: Severity | None = None
+    format: WebhookFormat | None = None
+    enabled: bool | None = None
+
+
+class WebhookOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    site: str | None
+    url: str
+    events: list[str]
+    min_severity: Severity
+    format: WebhookFormat
+    enabled: bool
+    secret_hint: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class WebhookCreated(WebhookOut):
+    secret: str = Field(description="The HMAC signing secret. Store it; it is not shown again.")
+
+
+class WebhookList(BaseModel):
+    webhooks: list[WebhookOut]
+
+
+class WebhookTestOut(BaseModel):
+    event_id: uuid.UUID
+    webhook: str
+
+
+class DeliveryOut(BaseModel):
+    id: uuid.UUID
+    webhook: str
+    event_id: uuid.UUID
+    event: EventKind
+    summary: str
+    status: DeliveryStatus
+    attempts: int
+    next_attempt_at: datetime | None
+    last_attempt_at: datetime | None
+    last_status_code: int | None
+    last_error: str | None
+    delivered_at: datetime | None
+    created_at: datetime
+
+    @classmethod
+    def of(cls, delivery: WebhookDelivery) -> DeliveryOut:
+        return cls(
+            id=delivery.id,
+            webhook=delivery.webhook.name,
+            event_id=delivery.event_id,
+            event=delivery.event.kind,
+            summary=delivery.event.summary,
+            status=delivery.status,
+            attempts=delivery.attempts,
+            next_attempt_at=delivery.next_attempt_at
+            if delivery.status is DeliveryStatus.PENDING
+            else None,
+            last_attempt_at=delivery.last_attempt_at,
+            last_status_code=delivery.last_status_code,
+            last_error=delivery.last_error,
+            delivered_at=delivery.delivered_at,
+            created_at=delivery.created_at,
+        )
+
+
+class DeliveryList(BaseModel):
+    deliveries: list[DeliveryOut]
+
+
+class AlertOut(BaseModel):
+    id: uuid.UUID
+    kind: EventKind
+    site: str | None
+    severity: Severity
+    summary: str
+    data: dict[str, Any]
+    deliveries: int = Field(description="Webhooks the alert was queued for.")
+    created_at: datetime
+
+    @classmethod
+    def of(cls, event: OutboxEvent, deliveries: int) -> AlertOut:
+        return cls(
+            id=event.id,
+            kind=event.kind,
+            site=event.data.get("site"),
+            severity=event.severity,
+            summary=event.summary,
+            data=event.data,
+            deliveries=deliveries,
+            created_at=event.created_at,
+        )
+
+
+class AlertList(BaseModel):
+    alerts: list[AlertOut]

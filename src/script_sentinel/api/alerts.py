@@ -1,0 +1,187 @@
+"""Schedules, webhooks, deliveries and alerts.
+
+``/v1/schedules`` and ``/v1/sites/{name}/schedule`` show when each site is scanned next
+and let you pause, resume or hurry it. ``/v1/webhooks`` registers endpoints (the signing
+secret is returned once, on creation or rotation), and ``/v1/alerts`` lists what the
+outbox raised.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Response, status
+
+from script_sentinel import outbox, schedule, sites, webhooks
+from script_sentinel.api.schemas import (
+    AlertList,
+    AlertOut,
+    DeliveryList,
+    DeliveryOut,
+    ErrorOut,
+    ScheduleList,
+    ScheduleOut,
+    WebhookCreate,
+    WebhookCreated,
+    WebhookList,
+    WebhookOut,
+    WebhookTestOut,
+    WebhookUpdate,
+)
+from script_sentinel.api.sites import Session
+from script_sentinel.db.models import DeliveryStatus, EventKind, Severity, Webhook, WebhookFormat
+
+router = APIRouter(tags=["alerts"])
+
+_ERRORS: dict[int | str, dict[str, object]] = {
+    404: {"model": ErrorOut},
+    409: {"model": ErrorOut},
+    422: {"model": ErrorOut},
+}
+
+
+def _schedule(view: schedule.ScheduleView) -> ScheduleOut:
+    return ScheduleOut.model_validate(view, from_attributes=True)
+
+
+@router.get("/v1/schedules")
+async def list_schedules(session: Session) -> ScheduleList:
+    """Every site's schedule, with whether it has gone 7 days without a successful scan."""
+    return ScheduleList(schedules=[_schedule(v) for v in await schedule.list_schedules(session)])
+
+
+@router.get("/v1/sites/{name}/schedule", responses=_ERRORS)
+async def get_schedule(name: str, session: Session) -> ScheduleOut:
+    return _schedule(await schedule.get_schedule(session, name))
+
+
+@router.post("/v1/sites/{name}/schedule/pause", responses=_ERRORS)
+async def pause_schedule(name: str, session: Session) -> ScheduleOut:
+    """Stop scheduled scans of a site (manual scans still run)."""
+    return _schedule(await schedule.set_paused(session, name, True))
+
+
+@router.post("/v1/sites/{name}/schedule/resume", responses=_ERRORS)
+async def resume_schedule(name: str, session: Session) -> ScheduleOut:
+    return _schedule(await schedule.set_paused(session, name, False))
+
+
+@router.post("/v1/sites/{name}/schedule/run-now", responses=_ERRORS)
+async def run_schedule_now(name: str, session: Session) -> ScheduleOut:
+    """Make the site due on the worker's next poll (and resume it if paused)."""
+    return _schedule(await schedule.run_now(session, name))
+
+
+def _webhook(hook: Webhook, names: dict[uuid.UUID, str]) -> WebhookOut:
+    return WebhookOut(
+        id=hook.id,
+        name=hook.name,
+        site=names.get(hook.site_id) if hook.site_id else None,
+        url=hook.url,
+        events=hook.events,
+        min_severity=hook.min_severity,
+        format=hook.format,
+        enabled=hook.enabled,
+        secret_hint=webhooks.secret_hint(hook.secret),
+        created_at=hook.created_at,
+        updated_at=hook.updated_at,
+    )
+
+
+@router.post("/v1/webhooks", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
+async def create_webhook(body: WebhookCreate, session: Session) -> WebhookCreated:
+    """Register a webhook. The response carries its secret; it is not shown again."""
+    hook = await webhooks.create_webhook(
+        session,
+        name=body.name,
+        url=body.url,
+        site_name=body.site,
+        events=body.events or webhooks.DEFAULT_EVENTS,
+        min_severity=body.min_severity or Severity.MEDIUM,
+        fmt=body.format or WebhookFormat.JSON,
+    )
+    names = await webhooks.site_names(session, [hook])
+    return WebhookCreated(**_webhook(hook, names).model_dump(), secret=hook.secret)
+
+
+@router.get("/v1/webhooks")
+async def list_webhooks(session: Session) -> WebhookList:
+    hooks = await webhooks.list_webhooks(session)
+    names = await webhooks.site_names(session, hooks)
+    return WebhookList(webhooks=[_webhook(h, names) for h in hooks])
+
+
+@router.get("/v1/webhooks/{name}", responses=_ERRORS)
+async def get_webhook(name: str, session: Session) -> WebhookOut:
+    hook = await webhooks.get_webhook(session, name)
+    return _webhook(hook, await webhooks.site_names(session, [hook]))
+
+
+@router.patch("/v1/webhooks/{name}", responses=_ERRORS)
+async def update_webhook(name: str, body: WebhookUpdate, session: Session) -> WebhookOut:
+    """Change a webhook. A disabled webhook keeps its pending deliveries for later."""
+    hook = await webhooks.update_webhook(
+        session,
+        name,
+        url=body.url,
+        events=body.events,
+        min_severity=body.min_severity,
+        fmt=body.format,
+        enabled=body.enabled,
+    )
+    return _webhook(hook, await webhooks.site_names(session, [hook]))
+
+
+@router.post("/v1/webhooks/{name}/rotate-secret", responses=_ERRORS)
+async def rotate_secret(name: str, session: Session) -> WebhookCreated:
+    """Replace the secret; the response carries the new one, which is not shown again."""
+    hook = await webhooks.rotate_secret(session, name)
+    names = await webhooks.site_names(session, [hook])
+    return WebhookCreated(**_webhook(hook, names).model_dump(), secret=hook.secret)
+
+
+@router.delete("/v1/webhooks/{name}", status_code=status.HTTP_204_NO_CONTENT, responses=_ERRORS)
+async def delete_webhook(name: str, session: Session) -> Response:
+    """Remove a webhook and its deliveries (the alerts stay)."""
+    await webhooks.delete_webhook(session, name)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/v1/webhooks/{name}/test", status_code=status.HTTP_202_ACCEPTED, responses=_ERRORS)
+async def test_webhook(name: str, session: Session) -> WebhookTestOut:
+    """Queue a test message for this webhook; the worker sends it on its next poll."""
+    event = await webhooks.send_test(session, name)
+    return WebhookTestOut(event_id=event.id, webhook=name)
+
+
+@router.get("/v1/webhooks/{name}/deliveries", responses=_ERRORS)
+async def list_deliveries(
+    name: str,
+    session: Session,
+    status: DeliveryStatus | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> DeliveryList:
+    rows = await webhooks.list_deliveries(session, name, status=status, limit=limit)
+    return DeliveryList(deliveries=[DeliveryOut.of(d) for d in rows])
+
+
+@router.post("/v1/deliveries/{delivery_id}/retry", responses=_ERRORS)
+async def retry_delivery(delivery_id: uuid.UUID, session: Session) -> DeliveryOut:
+    """Send a failed delivery again on the worker's next poll."""
+    await webhooks.retry_delivery(session, delivery_id)
+    return DeliveryOut.of(await webhooks.get_delivery(session, delivery_id))
+
+
+@router.get("/v1/alerts", responses=_ERRORS)
+async def list_alerts(
+    session: Session,
+    site: str | None = None,
+    kind: EventKind | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+) -> AlertList:
+    """Alerts the outbox raised, newest first, with how many webhooks each went to."""
+    site_id = (await sites.get_site(session, site)).id if site else None
+    events = await outbox.list_events(session, site_id, kind=kind, limit=limit)
+    counts = await outbox.delivery_counts(session, [e.id for e in events])
+    return AlertList(alerts=[AlertOut.of(e, counts.get(e.id, 0)) for e in events])
