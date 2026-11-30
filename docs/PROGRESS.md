@@ -881,3 +881,106 @@ checklist.
 **Next (day 10):** the worker and alerts. Per-site scan schedules (at most every 7 days
 by default), Postgres advisory locks, retries with backoff, and a transactional outbox with
 HMAC-signed webhooks (Slack-compatible payload).
+
+## Day 10 — 2026-11-30: worker and alerts
+
+**Done**
+
+- `schedule.py`: per-site scan schedules.
+  - A `scan_schedules` row per site: next run, paused, last attempt, last success, last
+    scan, consecutive failures, last error, and whether this failure streak was alerted.
+    A site without a row (never scanned) is due at once; a site without pages never is.
+  - Any scan that inventories a page (CLI, API or schedule) moves the next run to one
+    interval after it started, in the scan's transaction. Changing a site's interval
+    re-plans from the last success. A failed manual scan leaves the schedule alone.
+  - A failed scheduled scan (nothing inventoried, or an exception) backs off
+    exponentially with ±20% jitter: 5 minutes, doubling, at most 6 hours, never past the
+    site's interval. After `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures in a row (3) a
+    `scan.failed` alert is queued, once per streak, and the scan that ends the streak
+    queues `scan.recovered`.
+  - `overdue` flags a site with no successful scan in seven days (counted from its
+    creation before the first one): the PCI DSS 11.6.1 window.
+  - Locks: a session-level `pg_try_advisory_lock` per site, keyed by a stable 64-bit hash
+    of its id, held on a dedicated autocommit connection for the scan and released on exit
+    (or with the connection, if the worker dies). The worker re-checks that the site is
+    still due once it holds the lock. SQLite gets a process-local lock instead.
+- `outbox.py`: the transactional outbox. A scan's findings become one `findings.raised`
+  event (worst severity, counts per severity, up to 20 findings listed), inserted in the
+  scan's own transaction with one pending delivery per subscribed webhook. Events are
+  deduplicated by key. A webhook subscribes when it is enabled, covers the site (or all
+  sites), lists the event kind and the event is at least its `min_severity`; recoveries
+  skip the severity filter, so whoever heard about a failure hears it ended.
+- `webhooks.py`:
+  - Registry: name, URL (http(s), no credentials or fragment), optional site, events,
+    minimum severity, format, enabled. The `whsec_…` secret is shown on creation and
+    rotation only.
+  - Signatures follow Standard Webhooks: `webhook-id` (the delivery id, stable across
+    retries), `webhook-timestamp`, and `webhook-signature: v1,<base64 HMAC-SHA256 of
+    id.timestamp.body>`. `verify()` checks one with a 5-minute tolerance, accepts any of
+    several signatures (rotation) and compares in constant time.
+  - Rendering: JSON (the event plus a ready-made `text` line) or Slack (`text` and
+    `blocks` only), with mrkdwn escaping and Slack's 3,000-character section limit.
+  - The dispatcher claims due deliveries with `FOR UPDATE SKIP LOCKED` plus a
+    compare-and-set on `next_attempt_at`, which doubles as a lease, commits, and only then
+    posts. 2xx is delivered. Network errors, timeouts, 408, 425, 429 and 5xx are retried
+    with backoff (30 s doubling to 1 h, or a longer `Retry-After`, capped at 6 h) up to 8
+    attempts. Other statuses, redirects included, fail at once. A result is recorded only
+    if the delivery still carries the claim's lease, so a dispatcher whose lease ran out
+    can't overwrite the one that took over.
+- `worker.py` and `sentinel worker [--once] [--poll S] [--json]`: each tick scans the due
+  sites (two at a time by default) under their locks with `trigger=schedule`, then drains
+  due deliveries. A tick that fails (say, the database restarting) is logged and retried
+  on the next poll. SIGINT and SIGTERM stop it cleanly.
+- CLI: `schedule list|pause|resume|run-now`, `webhooks
+  add|list|update|rotate-secret|remove|test|deliveries|retry` and `alerts list`. API:
+  `/v1/schedules`, `/v1/sites/{name}/schedule[/pause|/resume|/run-now]`, `/v1/webhooks`
+  (CRUD, rotate-secret, test, deliveries), `/v1/deliveries/{id}/retry` and `/v1/alerts`.
+- Migration 0008: `scan_schedules`, `webhooks`, `outbox_events`, `webhook_deliveries`.
+- `examples/webhook_receiver.py`: a standard-library receiver that verifies each
+  signature, logs JSON lines and can answer 503 to its first N requests.
+- CI: a new smoke step against PostgreSQL:
+  - a baseline tick, then nothing due;
+  - the fixture vendor tag compromised mid-run and the site made due;
+  - a `findings.raised` alert that the receiver verifies, after one 503 and a retry with
+    the same `webhook-id`;
+  - two workers racing for one due site, of which exactly one scans it.
+- Found while building it: the first version of the claim read rows and then updated
+  them, and on SQLite (where reads don't lock) three concurrent dispatchers sent 16
+  messages for 12 deliveries. The compare-and-set claim fixed it, and the test that
+  caught it now runs on both databases. Signature timestamps also come from the wall
+  clock now, separate from the injected scheduling clock, because receivers check them
+  against their own.
+
+**Tests**
+
+- 1,061 tests pass locally on Python 3.13 against SQLite and PostgreSQL 16 (139 new), with
+  100% line and branch coverage, and on Python 3.12 against SQLite. Ruff and mypy (strict)
+  are clean.
+- New: `test_schedule.py` (backoff and jitter bounds, due ordering, pausing, interval
+  changes, failure streaks with one alert each and the recovery, overdue flags, lock keys,
+  local locks, advisory locks across two engines on PostgreSQL), `test_outbox.py`
+  (subscription filters, idempotent enqueue, the findings summary, and a scan rolled back
+  with its alert while a committed one keeps it), `test_webhooks.py` (a signature vector
+  computed independently, verify edge cases, rendering, the registry, delivery outcomes,
+  `Retry-After`, permanent failures, disabled webhooks, leases and fencing, concurrent
+  dispatchers, the HTTP sender against the example receiver and `MockTransport`),
+  `test_worker.py` (a compromised vendor reaching a real receiver, failures backing off
+  and recovering, errors rolled back, locked and stale sites, the run loop),
+  `test_api_alerts.py` and `test_cli_worker.py`.
+- The new CI step was run locally against PostgreSQL 16 first.
+
+**Known limitations (deliberate for now)**
+
+- Webhook secrets are stored in plain text in the database (HMAC needs the key itself).
+  Anyone who can read the database can forge messages; encrypting them at rest with a
+  key from the environment would close that.
+- Webhook URLs are not checked against private address ranges. Only operators can
+  register them today; with day 13's API keys that will matter more.
+- The worker scans inside one transaction per site, as `scan run` does: the network phase
+  holds no row locks, but the transaction is open while pages are fetched.
+- One alert per scan, not per finding, so a webhook's `min_severity` is compared with the
+  scan's worst finding and the message lists all of them (up to 20).
+
+**Next (day 11):** dynamic scripts. An optional Playwright renderer behind an interface
+catches scripts injected at runtime, with a fake renderer for tests, and the scanner merges
+static and rendered inventories.
