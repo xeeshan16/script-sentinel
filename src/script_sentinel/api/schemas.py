@@ -26,8 +26,10 @@ from script_sentinel.db.models import (
     OutboxEvent,
     Policy,
     PolicyKind,
+    RenderStatus,
     ScanStatus,
     ScanTrigger,
+    ScriptDiscovery,
     ScriptFetchOutcome,
     ScriptKind,
     ScriptType,
@@ -58,6 +60,11 @@ class SiteCreate(BaseModel):
         description="Ask each origin's robots.txt before fetching. Turn off for your own "
         "pages that robots.txt disallows for crawlers (checkout pages often are).",
     )
+    render_pages: bool = Field(
+        default=False,
+        description="Also load each page in a headless browser to inventory scripts that "
+        "other scripts add at runtime (needs SENTINEL_RENDERER).",
+    )
 
 
 class SiteUpdate(BaseModel):
@@ -66,6 +73,7 @@ class SiteUpdate(BaseModel):
     allowed_origins: list[str] | None = Field(default=None, min_length=1, max_length=50)
     scan_interval_hours: int | None = Field(default=None, ge=1, le=MAX_SCAN_INTERVAL_HOURS)
     respect_robots: bool | None = None
+    render_pages: bool | None = None
 
 
 class SiteOut(BaseModel):
@@ -74,6 +82,7 @@ class SiteOut(BaseModel):
     allowed_origins: list[str]
     scan_interval_hours: int
     respect_robots: bool
+    render_pages: bool
     page_count: int
     payment_page_count: int
     created_at: datetime
@@ -168,6 +177,23 @@ class ObservationOut(BaseModel):
     authorization_status: AuthorizationStatus | None = Field(
         description="The script's authorization status when this scan finished."
     )
+    discovery: ScriptDiscovery = Field(
+        description="static: in the HTML as served. injected: a <script> element another "
+        "script added at runtime. imported: loaded by a module, with no element."
+    )
+    loaded_by: str | None = Field(
+        description="Rendered scripts: the script that loaded it, when the browser said."
+    )
+    detached: bool = Field(
+        description="Rendered scripts: its element was removed from the document again."
+    )
+
+
+class RenderOut(BaseModel):
+    status: RenderStatus
+    error: str | None
+    elapsed_ms: int | None
+    scripts_added: int = Field(description="Scripts only the running page had.")
 
 
 class SnapshotOut(BaseModel):
@@ -185,6 +211,7 @@ class SnapshotOut(BaseModel):
     data_block_count: int
     security_headers: dict[str, list[str]]
     meta_csp: list[str]
+    render: RenderOut | None = Field(description="Set when the site renders its pages.")
     fetched_at: datetime
     scripts: list[ObservationOut]
 

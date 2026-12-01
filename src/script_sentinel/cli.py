@@ -53,10 +53,12 @@ from script_sentinel.db.models import (
     PageSnapshot,
     Policy,
     PolicyKind,
+    RenderStatus,
     Scan,
     ScanStatus,
     ScanTrigger,
     Script,
+    ScriptDiscovery,
     ScriptFetchOutcome,
     ScriptKind,
     ScriptObservation,
@@ -119,6 +121,11 @@ EXIT_UNAUTHORIZED = 4
 # ...and with this, under --fail-on SEVERITY, when the scan raised a finding at least that
 # severe (it wins over both). `sentinel inspect --fail-on` uses it for a verdict that severe.
 EXIT_FINDINGS = 5
+
+_RENDERER_OFF = (
+    "note: SENTINEL_RENDERER is off, so scans keep the static inventory and record that "
+    "rendering was unavailable; set SENTINEL_RENDERER=playwright to render pages"
+)
 
 DatabaseURL = Annotated[
     str | None,
@@ -239,6 +246,14 @@ def sites_add(
             help="Don't ask robots.txt (for your own pages that it disallows for crawlers).",
         ),
     ] = False,
+    render: Annotated[
+        bool,
+        typer.Option(
+            "--render",
+            help="Also load each page in a headless browser to inventory scripts added at "
+            "runtime (needs SENTINEL_RENDERER).",
+        ),
+    ] = False,
     url: DatabaseURL = None,
 ) -> None:
     """Register a site and the origins its pages may be fetched from."""
@@ -251,13 +266,17 @@ def sites_add(
             allowed_origins=origins,
             scan_interval_hours=hours,
             respect_robots=not ignore_robots,
+            render_pages=render,
         )
         typer.echo(
             f"added site {site.name}: {', '.join(site.allowed_origins)} "
             f"(scan every {site.scan_interval_hours}h"
             + ("" if site.respect_robots else ", robots.txt ignored")
+            + (", pages rendered" if site.render_pages else "")
             + ")"
         )
+        if site.render_pages and Settings().renderer == "off":
+            typer.echo(_RENDERER_OFF, err=True)
 
     _run(url, work)
 
@@ -275,18 +294,32 @@ def sites_update(
             "--respect-robots/--ignore-robots", help="Whether scans ask robots.txt first."
         ),
     ] = None,
+    render: Annotated[
+        bool | None,
+        typer.Option(
+            "--render/--no-render",
+            help="Whether scans also load pages in a headless browser.",
+        ),
+    ] = None,
     url: DatabaseURL = None,
 ) -> None:
-    """Change a site's scan interval or robots.txt handling."""
+    """Change a site's scan interval, robots.txt handling or rendering."""
 
     async def work(session: AsyncSession) -> None:
         site = await sites.update_site(
-            session, name, scan_interval_hours=interval, respect_robots=robots
+            session,
+            name,
+            scan_interval_hours=interval,
+            respect_robots=robots,
+            render_pages=render,
         )
         typer.echo(
             f"updated site {site.name}: scan every {site.scan_interval_hours}h, "
-            f"robots.txt {'respected' if site.respect_robots else 'ignored'}"
+            f"robots.txt {'respected' if site.respect_robots else 'ignored'}, "
+            f"pages {'rendered' if site.render_pages else 'not rendered'}"
         )
+        if render and Settings().renderer == "off":
+            typer.echo(_RENDERER_OFF, err=True)
 
     _run(url, work)
 
@@ -305,6 +338,7 @@ def sites_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
                             "name": s.site.name,
                             "allowed_origins": s.site.allowed_origins,
                             "scan_interval_hours": s.site.scan_interval_hours,
+                            "render_pages": s.site.render_pages,
                             "pages": s.page_count,
                             "payment_pages": s.payment_page_count,
                         }
@@ -496,6 +530,14 @@ def _snapshot_json(snap: PageSnapshot) -> dict[str, Any]:
         "warnings": snap.warnings,
         "security_headers": snap.security_headers,
         "meta_csp": snap.meta_csp,
+        "render": None
+        if snap.render_status is None
+        else {
+            "status": snap.render_status.value,
+            "error": snap.render_error,
+            "elapsed_ms": snap.render_ms,
+            "scripts_added": snap.rendered_script_count,
+        },
         "scripts": [
             {
                 "position": obs.position,
@@ -511,6 +553,9 @@ def _snapshot_json(snap: PageSnapshot) -> dict[str, Any]:
                 "authorization_status": (
                     obs.authorization_status.value if obs.authorization_status else None
                 ),
+                "discovery": obs.discovery.value,
+                "loaded_by": obs.initiator,
+                "detached": obs.detached,
             }
             for obs in snap.observations
         ],
@@ -561,6 +606,10 @@ def _observation_line(
     else:
         marker = " "
     extras = [obs.script_type.value]
+    if obs.discovery is not ScriptDiscovery.STATIC:
+        extras.append(obs.discovery.value)
+    if obs.detached:
+        extras.append("REMOVED ITS ELEMENT")
     if obs.authorization_status is not None:
         extras.append(obs.authorization_status.value)
     if obs.sri_status is not None:
@@ -572,7 +621,10 @@ def _observation_line(
     if obs.script_id in failed:
         extras.append(f"not fetched: {failed[obs.script_id]}")
     body = f"  {_short(obs.version.sri)}" if obs.version else ""
-    return f"      {marker} {obs.script.locator}  ({', '.join(extras)}){body}"
+    line = f"      {marker} {obs.script.locator}  ({', '.join(extras)}){body}"
+    if obs.initiator:
+        line += f"\n          loaded by {obs.initiator}"
+    return line
 
 
 _SEVERITY_COLOR = {
@@ -633,6 +685,13 @@ def _print_scan(scan: Scan, site_name: str, changes: _Changes) -> None:
                 f"{len(snap.observations)} scripts" + (f" ({fresh} new)" if fresh else "")
             )
             typer.echo(f"      headers: {describe_headers(snap.security_headers, snap.meta_csp)}")
+            if snap.render_status is RenderStatus.OK:
+                typer.echo(
+                    f"      rendered in {snap.render_ms} ms: "
+                    f"{snap.rendered_script_count} scripts only the running page had"
+                )
+            elif snap.render_status is not None:
+                typer.echo(f"      rendering {snap.render_status.value}: {snap.render_error}")
             for obs in snap.observations:
                 typer.echo(_observation_line(obs, failed, changes))
                 mismatched += obs.sri_status is SriStatus.MISMATCH
@@ -727,14 +786,20 @@ def scan_run(
     async def work(session: AsyncSession) -> tuple[Scan, str, list[Finding], _Changes]:
         known = await scanner.list_scripts(session, site)
         before = {s.locator for s in known}
-        async with PageFetcher(settings.fetch_limits()) as fetcher:
-            scan = await scanner.scan_site(
-                session,
-                site,
-                fetcher,
-                trigger=ScanTrigger.CLI,
-                concurrency=settings.scan_concurrency,
-            )
+        renderer = settings.make_renderer()
+        try:
+            async with PageFetcher(settings.fetch_limits()) as fetcher:
+                scan = await scanner.scan_site(
+                    session,
+                    site,
+                    fetcher,
+                    trigger=ScanTrigger.CLI,
+                    renderer=renderer,
+                    concurrency=settings.scan_concurrency,
+                )
+        finally:
+            if renderer is not None:
+                await renderer.aclose()
         detailed, name = await scanner.get_scan(session, scan.id)
         after = {s.locator for s in await scanner.list_scripts(session, site)}
         raised = await findings.scan_findings(session, scan.id)
@@ -1577,6 +1642,12 @@ def findings_show(
     _finding_line(finding)
     flag = " [payment]" if detail.get("payment_page") else ""
     typer.echo(f"  pages{flag}: {', '.join(detail.get('pages', []))}")
+    if detail.get("rendered_pages"):
+        loaded_by = ", ".join(detail.get("loaded_by") or []) or "unknown"
+        typer.echo(
+            f"  found by rendering the page; loaded by: {loaded_by}"
+            + ("; it removed its own element" if detail.get("detached") else "")
+        )
     if finding.status_changed_by:
         typer.echo(
             f"  {finding.status.value} by {finding.status_changed_by}"

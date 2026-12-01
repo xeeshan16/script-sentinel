@@ -11,6 +11,7 @@ from script_sentinel import __version__
 
 if TYPE_CHECKING:
     from script_sentinel.fetch import FetchLimits
+    from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
     from script_sentinel.violations import IngestLimits
     from script_sentinel.webhooks import DeliveryPolicy
@@ -184,6 +185,34 @@ class Settings(BaseSettings):
     webhook_retry_max_seconds: float = Field(
         default=3600.0, gt=0, le=7 * 86_400, description="Longest wait between deliveries."
     )
+    renderer: Literal["off", "playwright"] = Field(
+        default="off",
+        description="How sites with render_pages load pages in a browser. off: they keep "
+        "their static inventory and the snapshot says rendering was unavailable. playwright: "
+        "headless Chromium (pip install 'script-sentinel[render]').",
+    )
+    render_timeout_seconds: float = Field(
+        default=20.0, gt=0, le=120, description="Deadline for a rendered page's load event."
+    )
+    render_settle_seconds: float = Field(
+        default=2.0,
+        ge=0,
+        le=30,
+        description="After the load event, wait at most this long for the network to go "
+        "quiet, so scripts that load scripts get the chance to.",
+    )
+    render_concurrency: int = Field(
+        default=2, ge=1, le=16, description="Pages rendered at once per process."
+    )
+    render_browser_path: str | None = Field(
+        default=None, description="A Chromium binary to use instead of Playwright's own."
+    )
+    render_user_agent: str | None = Field(
+        default=None,
+        max_length=512,
+        description="The browser's User-Agent. Unset keeps the browser's own, so pages that "
+        "serve different code to crawlers serve the rendered page what browsers get.",
+    )
 
     @model_validator(mode="after")
     def _consistent(self) -> Settings:
@@ -233,6 +262,22 @@ class Settings(BaseSettings):
             max_attempts=self.webhook_max_attempts,
             base_seconds=self.webhook_retry_base_seconds,
             max_seconds=self.webhook_retry_max_seconds,
+        )
+
+    def make_renderer(self) -> Renderer | None:
+        """The configured renderer, or None when rendering is off. The caller closes it."""
+        if self.renderer == "off":
+            return None
+        from script_sentinel.render import PlaywrightRenderer, RenderLimits
+
+        return PlaywrightRenderer(
+            RenderLimits(
+                timeout_seconds=self.render_timeout_seconds,
+                settle_seconds=self.render_settle_seconds,
+                concurrency=self.render_concurrency,
+                browser_path=self.render_browser_path,
+                user_agent=self.render_user_agent,
+            )
         )
 
     def fetch_limits(self) -> FetchLimits:

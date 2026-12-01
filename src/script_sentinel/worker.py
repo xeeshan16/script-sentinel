@@ -37,6 +37,7 @@ from script_sentinel.config import Settings
 from script_sentinel.db import make_sessionmaker
 from script_sentinel.db.models import PageSnapshot, Scan, ScanStatus, ScanTrigger, Site, utcnow
 from script_sentinel.fetch import PageFetcher
+from script_sentinel.render import Renderer
 from script_sentinel.sites import SiteError
 from script_sentinel.webhooks import Dispatcher, DispatchStats, HttpSender, Sender
 
@@ -121,11 +122,15 @@ class Worker:
         self._clock = clock
         self._rng = rng or secrets.SystemRandom().random
         self.owns_sender = False
+        # Shared by the worker's scans and closed with it (see build_worker).
+        self.renderer: Renderer | None = None
 
     async def aclose(self) -> None:
         sender = self.dispatcher.sender
         if self.owns_sender and isinstance(sender, HttpSender):
             await sender.aclose()
+        if self.renderer is not None:
+            await self.renderer.aclose()
 
     async def due(self) -> list[tuple[uuid.UUID, str]]:
         async with self._sessionmaker() as session:
@@ -162,6 +167,7 @@ class Worker:
                             name,
                             fetcher,
                             trigger=ScanTrigger.SCHEDULE,
+                            renderer=self.renderer,
                             concurrency=self._page_concurrency,
                             clock=self._clock,
                         )
@@ -246,12 +252,13 @@ def build_worker(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     sender: Sender | None = None,
+    renderer: Renderer | None = None,
     clock: Callable[[], datetime] = utcnow,
     rng: Callable[[], float] | None = None,
 ) -> Worker:
     """A worker configured from settings. ``transport`` replaces the network for page
-    fetches and ``sender`` for webhooks (tests). The caller closes an HttpSender it
-    didn't pass in through :meth:`Worker.aclose`."""
+    fetches, ``sender`` for webhooks and ``renderer`` the configured renderer (tests).
+    :meth:`Worker.aclose` closes the renderer and an HttpSender the caller didn't pass in."""
     limits = settings.fetch_limits()
     sessionmaker = make_sessionmaker(engine)
     owned = sender is None
@@ -276,4 +283,5 @@ def build_worker(
         rng=rng,
     )
     worker.owns_sender = owned
+    worker.renderer = renderer if renderer is not None else settings.make_renderer()
     return worker

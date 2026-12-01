@@ -27,7 +27,7 @@ def test_version() -> None:
 def test_db_commands(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'cli.db'}"
     assert _invoke("db", "upgrade", "--url", url) == (0, "database upgraded to head\n")
-    assert _invoke("db", "current", "--url", url) == (0, "0008 (head)\n")
+    assert _invoke("db", "current", "--url", url) == (0, "0009 (head)\n")
     assert _invoke("db", "downgrade", "base", "--url", url) == (
         0,
         "database downgraded to base\n",
@@ -76,6 +76,7 @@ def test_sites_and_pages(sqlite_url: str) -> None:
             "name": "shop",
             "allowed_origins": ["http://localhost:8000", SHOP],
             "scan_interval_hours": 168,
+            "render_pages": False,
             "pages": 2,
             "payment_pages": 1,
         }
@@ -108,9 +109,12 @@ def test_robots_options(sqlite_url: str) -> None:
     code, out = _invoke(
         "sites", "update", "shop", "--respect-robots", "--interval-hours", "12", *url
     )
-    assert (code, out) == (0, "updated site shop: scan every 12h, robots.txt respected\n")
+    assert (code, out) == (
+        0,
+        "updated site shop: scan every 12h, robots.txt respected, pages not rendered\n",
+    )
     code, out = _invoke("sites", "update", "shop", "--ignore-robots", *url)
-    assert out == "updated site shop: scan every 12h, robots.txt ignored\n"
+    assert out == "updated site shop: scan every 12h, robots.txt ignored, pages not rendered\n"
     assert _invoke("sites", "update", "nope", "--ignore-robots", *url)[0] == 1
 
 

@@ -25,7 +25,8 @@ Anything that can't be inventoried (``javascript:`` or ``blob:`` sources, an emp
 an undecodable ``data:`` URL) is reported as a warning rather than silently dropped.
 
 Static parsing only sees scripts present in the HTML. Scripts injected at runtime by other
-scripts are the dynamic renderer's job (day 11 of the plan).
+scripts are found by rendering the page (see :mod:`script_sentinel.render`), which merges
+them into the same inventory.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import unquote_to_bytes, urldefrag, urljoin, urlsplit
 
-from script_sentinel.db.models import ScriptType
+from script_sentinel.db.models import ScriptDiscovery, ScriptType
 from script_sentinel.origins import MAX_URL_LENGTH, InvalidUrlError, origin_of
 
 # https://mimesniff.spec.whatwg.org/#javascript-mime-type
@@ -86,6 +87,10 @@ class ParsedScript:
     is_defer: bool = False
     nomodule: bool = False
     in_svg: bool = False
+    # Scripts found by rendering the page (see render.py) rather than in the served HTML.
+    discovery: ScriptDiscovery = ScriptDiscovery.STATIC
+    initiator: str | None = None  # the script that loaded it, when the browser said
+    detached: bool = False  # its element was removed from the document again
 
     @property
     def is_inline(self) -> bool:

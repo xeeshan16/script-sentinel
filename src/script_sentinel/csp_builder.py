@@ -52,6 +52,7 @@ from script_sentinel.db.models import (
     Finding,
     Page,
     PageSnapshot,
+    ScriptDiscovery,
     ScriptKind,
     ScriptObservation,
     ScriptType,
@@ -148,6 +149,7 @@ class Item:
     digests: dict[str, bytes]  # inline blocks
     sha384: str | None  # the body this page got, if known
     importmap: bool = False
+    discovery: ScriptDiscovery = ScriptDiscovery.STATIC
 
     @property
     def inline(self) -> bool:
@@ -160,6 +162,8 @@ class Item:
             nonce_digest=self.nonce_digest,
             integrity=self.integrity,
             digests=self.digests,
+            parser_inserted=self.discovery is ScriptDiscovery.STATIC,
+            module_import=self.discovery is ScriptDiscovery.IMPORTED,
         )
 
 
@@ -313,6 +317,7 @@ async def load(
                         ),
                         sha384=sha384,
                         importmap=obs.script_type is ScriptType.IMPORTMAP,
+                        discovery=obs.discovery,
                     )
                 )
             state.nonces = {o.nonce_digest for o in latest.observations if o.nonce_digest}

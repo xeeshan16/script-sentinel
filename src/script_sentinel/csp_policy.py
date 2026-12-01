@@ -456,6 +456,11 @@ class ScriptElement:
     nonce_digest: str | None = None
     integrity: str | None = None
     digests: Mapping[str, bytes] = field(default_factory=dict)
+    # False for scripts other scripts inserted at runtime and for module imports, which
+    # 'strict-dynamic' trusts (CSP3 §6.7.1.1: their parser metadata is not-parser-inserted).
+    parser_inserted: bool = True
+    # A module import: fetched with the importing script's nonce, which isn't recorded.
+    module_import: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,7 +481,7 @@ def _hash_matches(source: Source, digests: Mapping[str, bytes]) -> bool | None:
 
 
 def check_script(policy: Policy, element: ScriptElement, page: Url | None) -> Check:
-    """Whether one policy lets a parser-inserted ``<script>`` run (CSP3 §6.7.1.1, §6.7.3.3)."""
+    """Whether one policy lets a ``<script>`` run (CSP3 §6.7.1.1, §6.7.3.3)."""
     directive = policy.governing("script-src-elem")
     if directive is None:
         return Check(Outcome.ALLOWED, None, "no script-src-elem, script-src or default-src")
@@ -489,8 +494,21 @@ def check_script(policy: Policy, element: ScriptElement, page: Url | None) -> Ch
         for s in nonces
     ):
         return Check(Outcome.ALLOWED, directive, "its nonce matches")
+    if strict_dynamic and not element.parser_inserted:
+        return Check(
+            Outcome.ALLOWED,
+            directive,
+            "'strict-dynamic' trusts scripts that allowed scripts load (if what loaded it runs)",
+        )
     if not element.inline:
-        return _check_external(directive, sources, hashes, strict_dynamic, element, page)
+        check = _check_external(directive, sources, hashes, strict_dynamic, element, page)
+        if check.outcome is Outcome.BLOCKED and element.module_import and nonces:
+            return Check(
+                Outcome.UNKNOWN,
+                directive,
+                "module imports carry the importing script's nonce, which isn't recorded",
+            )
+        return check
     # The inline check: 'unsafe-inline' counts only without nonces, hashes or strict-dynamic.
     if (
         any(s.text == "'unsafe-inline'" for s in sources)

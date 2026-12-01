@@ -56,6 +56,7 @@ async def _site_out(session: AsyncSession, site: Site) -> SiteOut:
         allowed_origins=site.allowed_origins,
         scan_interval_hours=site.scan_interval_hours,
         respect_robots=site.respect_robots,
+        render_pages=site.render_pages,
         page_count=len(pages),
         payment_page_count=sum(p.payment_page for p in pages),
         created_at=site.created_at,
@@ -71,6 +72,7 @@ async def create_site(body: SiteCreate, session: Session, settings: AppSettings)
         allowed_origins=body.allowed_origins,
         scan_interval_hours=body.scan_interval_hours or settings.default_scan_interval_hours,
         respect_robots=body.respect_robots,
+        render_pages=body.render_pages,
     )
     return await _site_out(session, site)
 
@@ -85,6 +87,7 @@ async def list_sites(session: Session) -> SiteList:
                 allowed_origins=s.site.allowed_origins,
                 scan_interval_hours=s.site.scan_interval_hours,
                 respect_robots=s.site.respect_robots,
+                render_pages=s.site.render_pages,
                 page_count=s.page_count,
                 payment_page_count=s.payment_page_count,
                 created_at=s.site.created_at,
@@ -108,6 +111,7 @@ async def update_site(name: str, body: SiteUpdate, session: Session) -> SiteOut:
         allowed_origins=body.allowed_origins,
         scan_interval_hours=body.scan_interval_hours,
         respect_robots=body.respect_robots,
+        render_pages=body.render_pages,
     )
     return await _site_out(session, site)
 

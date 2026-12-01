@@ -85,12 +85,14 @@ async def create_site(
     allowed_origins: Sequence[str],
     scan_interval_hours: int,
     respect_robots: bool = True,
+    render_pages: bool = False,
 ) -> Site:
     site = Site(
         name=validate_site_name(name),
         allowed_origins=_origins(allowed_origins),
         scan_interval_hours=validate_scan_interval(scan_interval_hours),
         respect_robots=respect_robots,
+        render_pages=render_pages,
     )
     session.add(site)
     try:
@@ -132,6 +134,7 @@ async def update_site(
     allowed_origins: Sequence[str] | None = None,
     scan_interval_hours: int | None = None,
     respect_robots: bool | None = None,
+    render_pages: bool | None = None,
 ) -> Site:
     site = await get_site(session, name)
     if allowed_origins is not None:
@@ -150,6 +153,8 @@ async def update_site(
         await _reschedule(session, site)
     if respect_robots is not None:
         site.respect_robots = respect_robots
+    if render_pages is not None:
+        site.render_pages = render_pages
     await session.flush()
     return site
 

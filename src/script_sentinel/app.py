@@ -24,6 +24,7 @@ from script_sentinel.db import make_engine, make_sessionmaker
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
 from script_sentinel.ratelimit import RateLimiter
+from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
 
 _STATUS: dict[type[SiteError], int] = {
@@ -68,11 +69,14 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     publisher: Publisher | None = None,
+    renderer: Renderer | None = None,
 ) -> FastAPI:
-    """Build the app. ``transport`` replaces the network for page fetches and
-    ``publisher`` the Kafka producer in kafka mode (tests)."""
+    """Build the app. ``transport`` replaces the network for page fetches, ``publisher``
+    the Kafka producer in kafka mode and ``renderer`` the configured renderer (tests)."""
     settings = settings or Settings()
     limits = settings.fetch_limits()
+    if renderer is None:
+        renderer = settings.make_renderer()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -89,6 +93,8 @@ def create_app(
             # Flush or close the sink while the database is still there.
             if sink is not None:
                 await sink.close()
+            if renderer is not None:
+                await renderer.aclose()
             await engine.dispose()
 
     app = FastAPI(
@@ -100,6 +106,8 @@ def create_app(
     app.state.settings = settings
     # A fresh fetcher per scan, so each scan reads robots.txt again.
     app.state.fetcher_factory = lambda: PageFetcher(limits, transport=transport)
+    # One renderer (one browser, launched on first use) shared by the app's scans.
+    app.state.renderer = renderer
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
 
     @app.exception_handler(SiteError)

@@ -217,6 +217,22 @@ class ScriptType(enum.StrEnum):
     IMPORTMAP = "importmap"
 
 
+class ScriptDiscovery(enum.StrEnum):
+    """How a scan found a script on a page."""
+
+    STATIC = "static"  # a <script> element in the HTML as served
+    INJECTED = "injected"  # a <script> element another script added while the page ran
+    IMPORTED = "imported"  # loaded with no element of its own: a module import, import()
+
+
+class RenderStatus(enum.StrEnum):
+    """What happened when a page was rendered in a headless browser."""
+
+    OK = "ok"
+    FAILED = "failed"  # the browser couldn't load the page; the static inventory stands
+    UNAVAILABLE = "unavailable"  # the site asks for rendering but no renderer is configured
+
+
 class CspReportFormat(enum.StrEnum):
     CSP_REPORT = "csp-report"  # report-uri
     REPORTING_API = "reporting-api"  # report-to
@@ -300,6 +316,8 @@ class Site(Base):
     allowed_origins: Mapped[list[str]]
     scan_interval_hours: Mapped[int] = mapped_column(Integer)
     respect_robots: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # Also load each page in a headless browser to find scripts added at runtime.
+    render_pages: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
@@ -514,6 +532,12 @@ class PageSnapshot(Base):
         default=dict, server_default=text("'{}'")
     )
     meta_csp: Mapped[list[str]] = mapped_column(default=list, server_default=text("'[]'"))
+    # Rendering (sites with render_pages): NULL when the page wasn't rendered.
+    render_status: Mapped[RenderStatus | None] = mapped_column(_enum(RenderStatus, "render_status"))
+    render_error: Mapped[str | None] = mapped_column(String(1024))
+    render_ms: Mapped[int | None] = mapped_column(Integer)
+    # Scripts only the rendered page had (not in the HTML as served).
+    rendered_script_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     fetched_at: Mapped[datetime] = mapped_column(default=utcnow)
 
     scan: Mapped[Scan] = relationship(back_populates="snapshots")
@@ -564,6 +588,16 @@ class ScriptObservation(Base):
     authorization_status: Mapped[AuthorizationStatus | None] = mapped_column(
         _enum(AuthorizationStatus, "observation_authorization_status")
     )
+    # Static (in the HTML) or found by rendering the page; for rendered scripts, the URL of
+    # the script that loaded it when the browser said, and whether the element was removed
+    # from the document again before rendering finished (a way to hide from DOM checks).
+    discovery: Mapped[ScriptDiscovery] = mapped_column(
+        _enum(ScriptDiscovery, "script_discovery"),
+        default=ScriptDiscovery.STATIC,
+        server_default=ScriptDiscovery.STATIC.value,
+    )
+    initiator: Mapped[str | None] = mapped_column(String(2048))
+    detached: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     snapshot: Mapped[PageSnapshot] = relationship(back_populates="observations")
     script: Mapped[Script] = relationship()

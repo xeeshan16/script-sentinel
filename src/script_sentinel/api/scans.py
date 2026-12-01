@@ -12,6 +12,7 @@ from script_sentinel.api.schemas import (
     ErrorOut,
     FindingOut,
     ObservationOut,
+    RenderOut,
     ScanDetail,
     ScanList,
     ScanOut,
@@ -50,6 +51,14 @@ def _detail(scan: Scan, site_name: str, raised: list[Finding]) -> ScanDetail:
                 data_block_count=snap.data_block_count,
                 security_headers=snap.security_headers,
                 meta_csp=snap.meta_csp,
+                render=None
+                if snap.render_status is None
+                else RenderOut(
+                    status=snap.render_status,
+                    error=snap.render_error,
+                    elapsed_ms=snap.render_ms,
+                    scripts_added=snap.rendered_script_count,
+                ),
                 fetched_at=snap.fetched_at,
                 scripts=[
                     ObservationOut(
@@ -73,6 +82,9 @@ def _detail(scan: Scan, site_name: str, raised: list[Finding]) -> ScanDetail:
                         sri=obs.version.sri if obs.version else None,
                         sri_status=obs.sri_status,
                         authorization_status=obs.authorization_status,
+                        discovery=obs.discovery,
+                        loaded_by=obs.initiator,
+                        detached=obs.detached,
                     )
                     for obs in snap.observations
                 ],
@@ -137,6 +149,7 @@ async def run_scan(
             name,
             fetcher,
             trigger=ScanTrigger.API,
+            renderer=request.app.state.renderer,
             concurrency=settings.scan_concurrency,
         )
     detailed, site_name = await scanner.get_scan(session, scan.id)

@@ -37,12 +37,16 @@ sentinel = "script_sentinel.cli:app"
 kafka = [
     "aiokafka>=0.12",
 ]
+render = [
+    "playwright>=1.48",
+]
 
 [dependency-groups]
 dev = [
     "aiokafka>=0.12",
     "aiosqlite>=0.20",
     "mypy>=1.13",
+    "playwright>=1.48",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",

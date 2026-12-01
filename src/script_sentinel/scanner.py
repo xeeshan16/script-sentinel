@@ -15,6 +15,11 @@ network:
    recorded as a :class:`ScriptVersion`, and each ``integrity`` attribute is checked
    against the body the way a browser would.
 
+For a site with ``render_pages``, each page is also loaded in a headless browser through a
+:class:`~script_sentinel.render.Renderer`, and scripts only the running page had (injected
+by other scripts, or imported by modules) join the page's inventory with how they were
+found. From there they are fetched, hashed, versioned, authorized and judged like any other.
+
 Policies can change how external scripts are identified: one that drops cache-busting
 query parameters makes ``app.js?v=1`` and ``app.js?v=2`` the same inventory entry. Inline
 blocks are matched against the page's known inline scripts by content before position
@@ -46,10 +51,12 @@ from script_sentinel.db.models import (
     AuthorizationStatus,
     Page,
     PageSnapshot,
+    RenderStatus,
     Scan,
     ScanStatus,
     ScanTrigger,
     Script,
+    ScriptDiscovery,
     ScriptFetch,
     ScriptFetchOutcome,
     ScriptKind,
@@ -62,6 +69,7 @@ from script_sentinel.db.models import (
 )
 from script_sentinel.fetch import FetchResult, PageFetcher, ScriptFetchResult
 from script_sentinel.inventory import PageInventory, ParsedScript, inline_locator, parse_scripts
+from script_sentinel.render import Renderer, RenderResult, merge_rendered, unavailable
 from script_sentinel.sites import NotFoundError, ValidationError, get_site, list_pages
 from script_sentinel.sri import check_integrity_digests
 from script_sentinel.versions import BodyDigest, VersionRecorder, digest_body
@@ -75,6 +83,9 @@ class PageResult:
     fetch: FetchResult
     inventory: PageInventory | None
     fetched_at: datetime
+    # Sites with render_pages: what the browser saw, and how many scripts it added.
+    render: RenderResult | None = None
+    rendered_added: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,10 +177,17 @@ async def fetch_pages(
     pages: list[Page],
     fetcher: PageFetcher,
     *,
+    renderer: Renderer | None = None,
     concurrency: int = 4,
     clock: Callable[[], datetime] = utcnow,
 ) -> list[PageResult]:
-    """Fetch and parse every page. Never raises for a page that fails; it's recorded."""
+    """Fetch and parse every page. Never raises for a page that fails; it's recorded.
+
+    For a site with ``render_pages``, every page that was fetched is also rendered, and the
+    scripts only the browser saw are merged into its inventory (see :mod:`render`). The
+    browser loads the URL the fetcher ended up at, which is on the allowlist. A page that
+    can't be rendered keeps its static inventory.
+    """
     semaphore = asyncio.Semaphore(max(1, concurrency))
     origins = list(site.allowed_origins)
 
@@ -177,11 +195,23 @@ async def fetch_pages(
         async with semaphore:
             fetched_at = clock()
             result = await fetcher.fetch_page(page.url, origins, respect_robots=site.respect_robots)
-        inventory = None
-        if result.outcome is SnapshotOutcome.OK and result.text is not None:
-            # Relative URLs resolve against where the page ended up after redirects.
-            inventory = parse_scripts(result.text, result.final_url or page.url)
-        return PageResult(page.id, page.url, page.payment_page, result, inventory, fetched_at)
+        if result.outcome is not SnapshotOutcome.OK or result.text is None:
+            return PageResult(page.id, page.url, page.payment_page, result, None, fetched_at)
+        # Relative URLs resolve against where the page ended up after redirects.
+        page_url = result.final_url or page.url
+        inventory = parse_scripts(result.text, page_url)
+        if not site.render_pages:
+            return PageResult(page.id, page.url, page.payment_page, result, inventory, fetched_at)
+        if renderer is None:
+            rendered = unavailable(page_url)
+        else:
+            rendered = await renderer.render(page_url, origins)
+        added = 0
+        if rendered.status is RenderStatus.OK:
+            added = merge_rendered(inventory, rendered).added
+        return PageResult(
+            page.id, page.url, page.payment_page, result, inventory, fetched_at, rendered, added
+        )
 
     return list(await asyncio.gather(*(one(p) for p in pages)))
 
@@ -259,6 +289,7 @@ async def record_scan(
     }
     inline_locators = await assign_inline_locators(session, results, existing, inline_digests)
     baseline = await findings.baseline_pages(session, site.id)
+    render_baseline = await findings.render_baseline_pages(session, site.id)
     hosts = await findings.known_hosts(session, site)
     recorder = await VersionRecorder.load(
         session,
@@ -339,6 +370,10 @@ async def record_scan(
             data_block_count=inventory.data_blocks if inventory else 0,
             security_headers=dict(fetch.security_headers),
             meta_csp=list(inventory.meta_csp) if inventory else [],
+            render_status=result.render.status if result.render else None,
+            render_error=(result.render.error or "")[:1024] or None if result.render else None,
+            render_ms=result.render.elapsed_ms if result.render else None,
+            rendered_script_count=result.rendered_added,
             fetched_at=result.fetched_at,
         )
         session.add(snapshot)
@@ -387,6 +422,9 @@ async def record_scan(
                 inline_size_bytes=parsed.body_size,
                 version=version,
                 sri_status=sri_status,
+                discovery=parsed.discovery,
+                initiator=parsed.initiator,
+                detached=parsed.detached,
             )
             session.add(observation)
             observations.append(observation)
@@ -432,6 +470,11 @@ async def record_scan(
         activity = activities[observation.script.id]
         activity.pages.add(observation.snapshot.url)
         activity.payment_page = activity.payment_page or observation.snapshot.payment_page
+        if observation.discovery is not ScriptDiscovery.STATIC:
+            activity.rendered_pages.add(observation.snapshot.url)
+            activity.detached = activity.detached or observation.detached
+            if observation.initiator:
+                activity.initiators.add(observation.initiator)
     for script in seen_scripts:
         if script.id in served:
             # A script whose body couldn't be fetched keeps its previous current versions.
@@ -454,6 +497,7 @@ async def record_scan(
         scan,
         list(activities.values()),
         baseline=baseline,
+        render_baseline=render_baseline,
         hosts=hosts,
         own_hosts=findings.site_hosts(site),
         clock=clock,
@@ -482,6 +526,7 @@ async def scan_site(
     fetcher: PageFetcher,
     *,
     trigger: ScanTrigger,
+    renderer: Renderer | None = None,
     concurrency: int = 4,
     clock: Callable[[], datetime] = utcnow,
 ) -> Scan:
@@ -498,7 +543,9 @@ async def scan_site(
             f"sentinel pages add {site_name} URL"
         )
     started_at = clock()
-    results = await fetch_pages(site, pages, fetcher, concurrency=concurrency, clock=clock)
+    results = await fetch_pages(
+        site, pages, fetcher, renderer=renderer, concurrency=concurrency, clock=clock
+    )
     scripts = await fetch_scripts(results, fetcher, concurrency=concurrency, clock=clock)
     return await record_scan(
         session,

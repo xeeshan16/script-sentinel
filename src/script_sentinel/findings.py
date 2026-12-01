@@ -15,7 +15,10 @@ with what it served at the end of the previous successful fetch
   findings;
 * except that a script on a page's first scan whose code the skimmer heuristics flag
   (a ``high`` verdict or worse) raises ``script.suspicious``, so a skimmer that was
-  already running when monitoring started doesn't quietly become the baseline.
+  already running when monitoring started doesn't quietly become the baseline;
+* a script only rendering the page found (see :mod:`script_sentinel.render`) is measured
+  against the page's first *rendered* scan instead, so turning rendering on is a baseline
+  too. Its findings say which script loaded it and whether it removed its own element.
 
 Every finding on a body carries the heuristics' evidence: for a change, the signals the new
 body added and the verdicts on them; for a new or suspicious script, all of its signals
@@ -31,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -56,6 +60,7 @@ from script_sentinel.db.models import (
     FindingKind,
     FindingStatus,
     PageSnapshot,
+    RenderStatus,
     Scan,
     Script,
     ScriptKind,
@@ -83,6 +88,11 @@ class ScriptActivity:
     is_new: bool  # first seen in this scan
     pages: set[str] = field(default_factory=set)
     payment_page: bool = False
+    # Pages where only rendering found it (injected or imported at runtime), the scripts
+    # the browser said loaded it, and whether its element removed itself afterwards.
+    rendered_pages: set[str] = field(default_factory=set)
+    initiators: set[str] = field(default_factory=set)
+    detached: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +139,17 @@ def _closest(new: _Body, candidates: Sequence[_Body]) -> _Body:
 
 
 def _pages_detail(activity: ScriptActivity) -> dict[str, Any]:
-    return {"pages": sorted(activity.pages), "payment_page": activity.payment_page}
+    detail: dict[str, Any] = {
+        "pages": sorted(activity.pages),
+        "payment_page": activity.payment_page,
+    }
+    if activity.rendered_pages:
+        detail.update(
+            rendered_pages=sorted(activity.rendered_pages),
+            loaded_by=sorted(activity.initiators),
+            detached=activity.detached,
+        )
+    return detail
 
 
 def _host(locator: str) -> str | None:
@@ -162,6 +182,18 @@ async def known_hosts(session: AsyncSession, site: Site) -> set[str]:
     )
     candidates = [*site.allowed_origins, *locators]
     return {h for h in (_host(value) for value in candidates) if h}
+
+
+async def render_baseline_pages(session: AsyncSession, site_id: uuid.UUID) -> set[str]:
+    """The page URLs of the site that some scan has already rendered."""
+    return set(
+        await session.scalars(
+            select(PageSnapshot.url)
+            .join(Scan, Scan.id == PageSnapshot.scan_id)
+            .where(Scan.site_id == site_id, PageSnapshot.render_status == RenderStatus.OK)
+            .distinct()
+        )
+    )
 
 
 async def baseline_pages(session: AsyncSession, site_id: uuid.UUID) -> set[str]:
@@ -213,6 +245,7 @@ async def detect(
     baseline: set[str],
     hosts: set[str],
     own_hosts: frozenset[str] = frozenset(),
+    render_baseline: AbstractSet[str] = frozenset(),
     clock: Callable[[], datetime] = utcnow,
 ) -> list[Finding]:
     """Raise the findings for one scan (see the module docs). Adds them to the session.
@@ -220,6 +253,9 @@ async def detect(
     ``baseline`` holds the pages inventoried before this scan (see
     :func:`baseline_pages`), ``hosts`` the hosts known before it (:func:`known_hosts`) and
     ``own_hosts`` the hosts of the site's origins (:func:`site_hosts`).
+    ``render_baseline`` holds the pages rendered before this scan
+    (:func:`render_baseline_pages`): a script only rendering found counts as added on those
+    pages only, so turning rendering on for a site doesn't flood the findings either.
     """
     wanted: set[uuid.UUID] = set()
     for activity in activities:
@@ -235,7 +271,8 @@ async def detect(
         before = [bodies[uuid.UUID(v)] for v in activity.previous_ids if uuid.UUID(v) in bodies]
         context = context_for(activity.script, own_hosts)
         if activity.is_new:
-            if activity.pages & baseline:
+            static_pages = activity.pages - activity.rendered_pages
+            if static_pages & baseline or activity.rendered_pages & render_baseline:
                 raised.append(await _added(scan, activity, bodies, hosts, context, now))
             else:
                 suspicious = await _suspicious(scan, activity, bodies, context, now)
