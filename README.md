@@ -12,7 +12,7 @@ code runs on your checkout page with your users' trust. script-sentinel keeps an
 every script your pages load, pins what each one should look like, and tells you when one
 changes and whether the change looks like a skimmer.
 
-> **Status: in active development (day 10 of 14).** Scans fetch your pages, inventory every
+> **Status: in active development (day 11 of 14).** Scans fetch your pages, inventory every
 > script they load, download and hash every script body, keep a version history per script,
 > check `integrity` attributes the way a browser does, and snapshot each page's security
 > headers. Every script is approved (with a written justification), rejected or pending,
@@ -35,7 +35,10 @@ changes and whether the change looks like a skimmer.
 > would break), and turns it all into a rollout checklist. A worker runs each site's scans
 > on schedule (at most seven days apart), retries failures with backoff under PostgreSQL
 > advisory locks, and posts alerts from a transactional outbox to HMAC-signed webhooks,
-> as JSON or Slack messages. See [docs/PLAN.md](docs/PLAN.md) for the roadmap and [docs/PROGRESS.md](docs/PROGRESS.md) for the daily log.
+> as JSON or Slack messages. Sites can also have their pages rendered in headless Chromium,
+> so scripts that other scripts inject at runtime (tag managers, chat widgets, a skimmer's
+> second stage) and modules that other modules import join the inventory too, each with the
+> script that loaded it. See [docs/PLAN.md](docs/PLAN.md) for the roadmap and [docs/PROGRESS.md](docs/PROGRESS.md) for the daily log.
 
 ## Why
 
@@ -69,7 +72,7 @@ changes and whether the change looks like a skimmer.
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
 | Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now | ✅ day 10 |
-| Dynamic scripts | Optional headless-browser renderer for runtime-injected scripts | day 11 |
+| Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
 | Evidence | 6.4.3 / 11.6.1-style exports in JSON and Markdown; optional LLM diff explainer with a deterministic fake | day 12 |
 
 ## Architecture
@@ -80,8 +83,10 @@ flowchart LR
         sites["/v1/sites<br/>registry + allowlist"]
         csp["/v1/reports/csp/{site}<br/>CSP report collector"]
     end
-    worker["Worker<br/>due sites · advisory locks<br/>retries with backoff"] --> scanner["Scanner<br/>fetch → parse → hash"]
+    worker["Worker<br/>due sites · advisory locks<br/>retries with backoff"] --> scanner["Scanner<br/>fetch → parse → render → hash"]
     scans["/v1/sites/{name}/scans"] --> scanner
+    scanner -- "sites with render_pages" --> renderer["Renderer<br/>headless Chromium · isolated-world recorder<br/>(or the fake)"]
+    renderer -- "injected and imported scripts" --> scanner
     scanner --> store[("PostgreSQL<br/>sites · pages · scripts<br/>versions · findings")]
     scanner --> policy["Authorization<br/>decisions · policies"]
     policy --> trail[("Audit trail<br/>hash-chained")]
@@ -1295,6 +1300,77 @@ including `scan run` and the API, moves the schedule on. Also: `schedule pause|r
 `webhooks update --disable` (pending deliveries wait), `webhooks test`, `webhooks
 rotate-secret` and `webhooks retry DELIVERY_ID`.
 
+### Render pages to see what loads at runtime
+
+Static parsing sees the HTML as served. The fixture shop's support page has three scripts
+there; its chat widget, which a tag-manager style snippet injects, isn't one of them. Turn
+rendering on for the site and choose a renderer (`pip install 'script-sentinel[render]'`
+and `playwright install chromium`, or point `SENTINEL_RENDER_BROWSER_PATH` at a Chromium):
+
+```console
+$ uv run sentinel sites update help --render
+updated site help: scan every 168h, robots.txt respected, pages rendered
+$ SENTINEL_RENDERER=playwright uv run sentinel scan run help
+scan 68ed745d-d799-49b7-bd9c-fa003eabccfe of help: completed in 1.39s (1 pages: 1 ok)
+  ok       http://127.0.0.1:8000/support.html  200  7 scripts (4 new)
+      headers: nosniff, Referrer-Policy
+      rendered in 1315 ms: 4 scripts only the running page had
+        http://127.0.0.1:8000/js/app.js  (classic, pending)  sha384-oaeGFW/oKjuWczG…
+        http://127.0.0.1:8000/support.html#inline-1  (classic, pending)  sha384-GtFROaISzR2ssk/…
+        http://127.0.0.1:8000/js/support.mjs  (module, pending)  sha384-K1d8rIy0J+X73i/…
+      + http://127.0.0.1:8001/widgets/v1/loader.js  (classic, injected, pending)  sha384-Aah8HL4KvqZS0Me…
+          loaded by http://127.0.0.1:8000/support.html
+      + http://127.0.0.1:8001/widgets/v1/chat-ui.js  (classic, injected, pending)  sha384-AFB8O5Oy4NEijrA…
+          loaded by http://127.0.0.1:8001/widgets/v1/loader.js
+      + http://127.0.0.1:8000/support.html#inline-2  (classic, injected, pending)  sha384-2e2VIw8CepL/Tp7…
+      + http://127.0.0.1:8000/js/hours.mjs  (module, imported, pending)  sha384-syUVRaROBmPY4Qy…
+          loaded by http://127.0.0.1:8000/js/support.mjs
+inventory: 7 scripts seen, 4 new
+authorization: 0 approved, 7 pending, 0 rejected
+bodies: 5 external fetched, 0 failed; 4 new versions, 0 scripts changed
+```
+
+The page's first render is a baseline, so these four are inventoried, not reported. From
+then on they are watched like any other script. Here the chat UI, which no HTML anywhere
+references, is compromised on the CDN:
+
+```console
+$ SENTINEL_RENDERER=playwright uv run sentinel scan run help --fail-on high
+…
+      ~ http://127.0.0.1:8001/widgets/v1/chat-ui.js  (classic, injected, pending)  sha384-eotX9EDtrC54iHj…
+          loaded by http://127.0.0.1:8001/widgets/v1/loader.js
+…
+findings: 1 (review with: sentinel findings show ID)
+  HIGH     401aee16-d851-48a1-ab41-5445f51cf182  Script changed: http://127.0.0.1:8001/widgets/v1/chat-ui.js
+           the code changed; references new hosts: collect.skim.test; reads cookie and sends data to collect.skim.test
+$ echo $?
+5
+$ uv run sentinel findings show 401aee16-d851-48a1-ab41-5445f51cf182 | head -5
+finding 401aee16-d851-48a1-ab41-5445f51cf182 (help): script.changed, open
+  HIGH     Script changed: http://127.0.0.1:8001/widgets/v1/chat-ui.js
+           the code changed; references new hosts: collect.skim.test; reads cookie and sends data to collect.skim.test
+  pages: http://127.0.0.1:8000/support.html
+  found by rendering the page; loaded by: http://127.0.0.1:8001/widgets/v1/loader.js
+```
+
+How it works:
+
+- The browser loads the URL the static fetch ended up at, in a fresh context (no cookies or
+  storage carried between pages), waits for the load event and then up to
+  `SENTINEL_RENDER_SETTLE_SECONDS` for the network to go quiet, so loaders get to load.
+- A `MutationObserver` installed before any page script, in an isolated world the page
+  can't see or tamper with, keeps every `<script>` element that enters the document with
+  the attributes it had on insertion. Network events add scripts with no element (module
+  imports, `import()`), and their initiators say which script loaded what.
+- A script whose element is gone again when rendering ends is marked `REMOVED ITS
+  ELEMENT`, a common way for loaders to hide from DOM checks.
+- Only the main frame counts (an iframe is another document). Images, media and fonts are
+  never downloaded, service workers are blocked, a script's navigation off the allowlist is
+  answered with an empty `204` so the browser stays put, and a page that redirects off the
+  allowlist fails to render.
+- Rendering never fails a scan: a page that can't be rendered keeps its static inventory
+  and its snapshot says why (`failed`, or `unavailable` when `SENTINEL_RENDERER` is off).
+
 ### The API
 
 Or run the API (interactive docs at `http://127.0.0.1:8080/docs`):
@@ -1353,7 +1429,7 @@ $ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness (database ping); `503` when the database is unreachable |
-| `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`) |
+| `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`, `respect_robots`, `render_pages`) |
 | `GET` | `/v1/sites` | List sites with page counts |
 | `GET` | `/v1/sites/{name}` | One site |
 | `PATCH` | `/v1/sites/{name}` | Change origins or interval (`409` if a page would fall off the allowlist) |
@@ -1402,7 +1478,9 @@ $ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
 | `GET` | `/v1/alerts?site=…&kind=…&limit=50` | Alerts the outbox raised, newest first, with how many webhooks each went to |
 | `GET` | `/v1/csp/ingest` | This process's ingest mode; for buffered: pending, flushes, written, dropped, refused, last error; for kafka: messages and reports published, failures |
 
-`PATCH /v1/sites/{name}` also accepts `respect_robots`. The `actor` on authorization and
+`PATCH /v1/sites/{name}` also accepts `respect_robots` and `render_pages`. In scan results
+each page carries `render` (status, error, time, scripts added) when its site renders, and
+each script `discovery` (`static`, `injected` or `imported`), `loaded_by` and `detached`. The `actor` on authorization and
 finding requests is recorded as given: the API has no authentication yet (day 13 adds it),
 so run it on a trusted network until then. A scan through the API runs inside the request;
 scheduled scans run in `sentinel worker`.
@@ -1444,6 +1522,12 @@ scheduled scans run in `sentinel worker`.
 | `SENTINEL_WEBHOOK_MAX_ATTEMPTS` | `8` | Attempts before a delivery is marked failed |
 | `SENTINEL_WEBHOOK_RETRY_BASE_SECONDS` | `30` | First wait after a failed delivery; doubles per attempt (or the endpoint's `Retry-After`, if longer) |
 | `SENTINEL_WEBHOOK_RETRY_MAX_SECONDS` | `3600` | Longest wait between deliveries |
+| `SENTINEL_RENDERER` | `off` | `off` or `playwright`: how sites with `render_pages` load their pages in a browser. Off, they keep the static inventory and the snapshot says rendering was unavailable |
+| `SENTINEL_RENDER_TIMEOUT_SECONDS` | `20` | Deadline for a rendered page's load event |
+| `SENTINEL_RENDER_SETTLE_SECONDS` | `2` | After the load event, how long to wait at most for the network to go quiet |
+| `SENTINEL_RENDER_CONCURRENCY` | `2` | Pages rendered at once per process |
+| `SENTINEL_RENDER_BROWSER_PATH` | none | A Chromium binary to use instead of Playwright's own |
+| `SENTINEL_RENDER_USER_AGENT` | the browser's own | User-Agent for rendering; the default means pages that serve crawlers different code serve the browser what browsers get |
 | `SENTINEL_ACTOR` | login name | Who the CLI records in the audit trail (`--actor` overrides it) |
 
 The default URL's credentials are local-development placeholders; set your own in production.
@@ -1456,9 +1540,11 @@ uv run ruff check . && uv run ruff format --check .
 uv run mypy
 uv run pytest --cov
 
-# Also run the suite against PostgreSQL, and the Kafka adapters against a broker:
+# Also run the suite against PostgreSQL, the Kafka adapters against a broker, and the
+# renderer against headless Chromium (SENTINEL_TEST_BROWSER_PATH picks another binary):
 export SENTINEL_TEST_DATABASE_URL=postgresql+asyncpg://sentinel:sentinel@localhost:5432/sentinel
 export SENTINEL_TEST_KAFKA_BOOTSTRAP=localhost:9092
+uv run playwright install chromium && export SENTINEL_TEST_BROWSER=1
 uv run pytest
 ```
 
@@ -1467,7 +1553,10 @@ single-node Kafka 3.9 broker, builds the package, smoke-tests the CLI and API ag
 PostgreSQL, the buffered and kafka ingest modes, scans the fixture site, and runs the
 worker end to end: a baseline tick, the vendor compromised mid-run, a `findings.raised`
 alert that the example receiver verifies after one `503` and a retry, and two workers
-racing for one due site, of which exactly one scans it.
+racing for one due site, of which exactly one scans it. With Chromium installed, it renders
+the fixture support page: the four runtime scripts are inventoried with who loaded them,
+the first render is a baseline, and compromising the chat UI (which no HTML references)
+fails `--fail-on high` with a finding that names its loader.
 
 Scanner tests run against two real HTTP servers on `127.0.0.1` (the shop and a vendor CDN on
 another origin) whose pages and scripts the tests change mid-run, plus `httpx.MockTransport`
@@ -1544,6 +1633,8 @@ src/script_sentinel/
   webhooks.py       webhook registry, Standard Webhooks signatures, JSON and Slack
                     rendering, the dispatcher (claims, leases, retries)
   worker.py         the worker loop: due scans, then due deliveries
+  render.py         the renderer interface, the Playwright renderer (isolated-world
+                    recorder, CDP initiators), the fake, and merging into the inventory
 examples/
   serve.py          serves the fixture shop and its CDN on two local origins
   fixture-site/     synthetic shop for the quick start and CI

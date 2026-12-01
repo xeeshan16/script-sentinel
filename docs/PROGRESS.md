@@ -984,3 +984,113 @@ HMAC-signed webhooks (Slack-compatible payload).
 **Next (day 11):** dynamic scripts. An optional Playwright renderer behind an interface
 catches scripts injected at runtime, with a fake renderer for tests, and the scanner merges
 static and rendered inventories.
+
+## Day 11 — 2026-12-01: dynamic scripts
+
+**Done**
+
+- `render.py`: rendering pages in a headless browser.
+  - A `Renderer` protocol (`render(url, allowed_origins)` returns a `RenderResult`, never
+    raises; `aclose()`), a `FakeRenderer` with canned results per URL for tests, and
+    `PlaywrightRenderer` behind the new optional `render` extra.
+  - `PlaywrightRenderer` launches one Chromium per process on first use (again if it went
+    away) and renders each page in a fresh context, at most `SENTINEL_RENDER_CONCURRENCY`
+    at once. It waits for the load event, then up to `SENTINEL_RENDER_SETTLE_SECONDS` for
+    the network to go quiet so loaders get to load.
+  - What it records:
+    - a `MutationObserver` installed with `Page.addScriptToEvaluateOnNewDocument` in an
+      isolated world keeps every `<script>` element that enters the document, with the
+      attributes it had on insertion and whether it is still connected at the end. Page
+      scripts can't see or tamper with it;
+    - CDP `Network.requestWillBeSent` events for script requests add scripts with no
+      element (module imports, `import()`), and their initiator stacks say which script
+      loaded each one;
+    - only the main frame counts.
+  - Guard rails: images, media and fonts are never downloaded, service workers are
+    blocked, a script's navigation off the allowlist is answered with an empty 204 (the
+    browser stays put), and a page that redirects off the allowlist fails to render.
+  - `merge_rendered` appends what only the running page had to the static inventory:
+    external scripts by URL, inline blocks by text (newlines normalized the way browsers
+    do, duplicates counted), data blocks skipped, `data:` URLs decoded, unfetchable
+    sources (`blob:`) and oversized blocks turned into warnings, at most 500 per page.
+    Each added script is `injected` or `imported`, with its initiator, and `detached`
+    when its element removed itself (also a page warning).
+- Scanner: sites have a `render_pages` switch (CLI `sites add --render`, `sites update
+  --render/--no-render`, API `render_pages`). Every page of such a site that was fetched
+  is rendered at the URL the fetcher ended up at; rendered scripts are then fetched,
+  hashed, versioned, authorized and judged like static ones. A failed render keeps the
+  static inventory; with `SENTINEL_RENDERER=off` the snapshot says rendering was
+  `unavailable`. Snapshots record the render status, error, time and how many scripts it
+  added; observations record discovery, initiator and `detached`.
+- Findings: a script only rendering found is measured against the page's first
+  successful *render*, so turning rendering on for a site is a baseline too (no flood of
+  `script.added`). Findings on rendered scripts carry `rendered_pages`, `loaded_by` and
+  `detached`, and `findings show` prints who loaded it.
+- CSP: the evaluator now knows whether a script was parser-inserted. Injected scripts and
+  module imports are allowed by `'strict-dynamic'` (CSP3 §6.7.1.1), and a module import
+  blocked under a nonce policy is `unknown`, since imports carry the importing script's
+  nonce, which isn't recorded.
+- Output: `scan run` prints the render line per page and marks rendered scripts
+  (`injected`, `imported`, `REMOVED ITS ELEMENT`, `loaded by …`); the JSON and the API
+  carry `render`, `discovery`, `loaded_by` and `detached`.
+- The API shares one renderer across requests and the worker one across its scans; both
+  close it on shutdown. Settings: `SENTINEL_RENDERER` (`off` or `playwright`),
+  `SENTINEL_RENDER_TIMEOUT_SECONDS`, `SENTINEL_RENDER_SETTLE_SECONDS`,
+  `SENTINEL_RENDER_CONCURRENCY`, `SENTINEL_RENDER_BROWSER_PATH`,
+  `SENTINEL_RENDER_USER_AGENT` (unset keeps the browser's own, so cloaking pages serve the
+  browser what browsers get).
+- Migration 0009: `sites.render_pages`, render columns on `page_snapshots`, and
+  `discovery`, `initiator` and `detached` on `script_observations`.
+- Fixture shop: `support.html`, where an inline snippet injects the chat widget's
+  `loader.js`, which injects `chat-ui.js` and an inline config block, and `support.mjs`
+  imports `hours.mjs`. Static parsing finds 3 scripts there; rendering finds all 7.
+- CI installs Chromium and runs the browser tests. A new smoke step scans the support
+  page statically (3 scripts), with rendering on but no renderer (`unavailable`), then
+  with Playwright (7 scripts, the 4 new ones with their initiators, no findings on the
+  first render), then compromises `chat-ui.js` and expects `--fail-on high` to exit 5 with
+  a `script.changed` finding whose `loaded_by` is the loader.
+- Found while building it:
+  - Aborting a script's off-allowlist navigation made Chromium replace the page with an
+    error page, which then failed the render. Answering it with a 204 keeps the page.
+  - With the 204, `page.goto(wait_until="load")` waited for the navigation that never
+    commits and timed out; the renderer now waits for the commit and then for
+    `document.readyState`.
+  - The first real render recorded `hours.mjs` as a classic script. Script requests with
+    no element of their own are module graph loads, so they are now recorded as modules.
+
+**Tests**
+
+- 1,101 tests pass locally (40 new) on Python 3.13 against SQLite and PostgreSQL 16 with headless
+  Chromium (Playwright 1.65 driving the sandbox's preinstalled Chromium headless shell),
+  with 100% line and branch coverage. Ruff and mypy (strict) are clean.
+- New: `test_render.py` (merging: duplicates, CRLF, injected and imported scripts,
+  detached ones, everything that can't be inventoried, the cap; combining recorder
+  elements with network requests; initiators; the fake; settings; a missing Playwright
+  package; and against real Chromium: the fixture support page, a script that removes
+  itself, an inline script given its text after insertion, a blocked image, a redirect off
+  the allowlist, a script navigating away, a refused connection and a browser that went
+  away) and `test_scan_render.py` (the merged inventory with fetches, versions and
+  authorization; a compromised injected script; a new injected script with its loader;
+  turning rendering on as a baseline; static scripts on a baselined page; unavailable and
+  failed renders; pages that fail to fetch; `'strict-dynamic'` and module imports in the
+  CSP evaluator and the compare view; the CLI, API and worker).
+- The new CI smoke step was run locally against PostgreSQL 16 first, and the README output
+  comes from a real run against the fixture shop.
+
+**Known limitations (deliberate for now)**
+
+- Scripts are fetched again by the HTTP fetcher to be hashed, not taken from the browser's
+  responses, so a CDN that serves different bodies to different clients could show the
+  browser one script and the fetcher another. Comparing the browser's response hashes
+  with the fetched ones would catch that cloaking.
+- The recorder sees what happens before rendering settles. Code that waits for a click,
+  a form field or a timer longer than the settle time isn't triggered; the static
+  heuristics still read the loader's code.
+- Inline event handlers (`onclick="…"`), `eval` and `new Function` bodies, and scripts
+  in iframes (another document, often the PSP's own) are not inventoried.
+- Initiators come from the browser's network events, so injected inline blocks (no
+  request) have no initiator.
+
+**Next (day 12):** evidence and the explainer. 6.4.3/11.6.1 evidence exports (inventory
+with justifications, scan history, alerts and the audit trail's verified head hash) in
+JSON and Markdown, plus an optional LLM diff explainer with a deterministic fake.
