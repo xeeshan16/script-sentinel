@@ -1094,3 +1094,122 @@ static and rendered inventories.
 **Next (day 12):** evidence and the explainer. 6.4.3/11.6.1 evidence exports (inventory
 with justifications, scan history, alerts and the audit trail's verified head hash) in
 JSON and Markdown, plus an optional LLM diff explainer with a deterministic fake.
+
+## Day 12 — 2026-12-02: evidence and explainer
+
+**Done**
+
+- `evidence.py`: PCI DSS 6.4.3 / 11.6.1-style evidence for one site over a period (90 days
+  by default, at most 400; `--since`, `--until`, `--days`; times without a timezone are
+  UTC), as one JSON document:
+  - `pages`: every registered page, plus pages removed since that have snapshots in the
+    period. For each: successful inventories, failures by outcome, robots.txt skips, the
+    last inventory, the longest stretch without a successful one and every stretch over
+    7 days. Stretches start at the last inventory before the period (or when the page was
+    added) and run to the period's end, so a gap still open then counts. Also the security
+    headers it served last and each time they changed (header names, and the `<meta>` CSP).
+  - `inventory`: the scripts of each page's last successful inventory in the period, with
+    the status they had at the end of that scan (the least authorized one if pages
+    disagree) and the status now, the decision, scope, who decided and when, the
+    justification and whether it came from the decision or a policy (named), the body's
+    SHA-384, SRI value and size, whether the page sets `integrity` and what the check
+    found, how the script was discovered and what loaded it.
+  - `scans` (totals by status and trigger, the most recent 500 listed), `findings` (raised
+    in the period, or raised before it and not resolved by its start; how and when each
+    was handled, hours to resolve, stored explanations), `alerts` (outbox events with
+    delivery counts, and the webhooks covering the site, never their URLs or secrets) and
+    `audit` (the chain verified in full, its head as of the period's end, the period's
+    events).
+  - `checks`: ten pass/warn/fail lines tied to 6.4.3, 11.6.1 or general: payment pages
+    registered, checked at least every 7 days, checks succeeding, every script approved,
+    every approval justified, integrity (an `integrity` mismatch fails, an unhashed script
+    warns), security headers (no CSP at all warns), findings handled (an unresolved high or
+    critical fails, others warn), alerts configured (none, or failed deliveries, warn),
+    audit trail intact. Each lists what's behind it. The notes say they are not a
+    compliance determination.
+  - `digest`: SHA-256 over the canonical JSON of the rest. `verify_document` rechecks it;
+    `verify_against` checks the database still holds the exported head event, with the same
+    hash, at the same sequence number, and that the chain still verifies. A rebuilt chain
+    passes `audit verify` but fails this; a shortened one loses the event.
+  - `render_markdown`: the report, rendered from the JSON so the two always agree (cells
+    escaped, long lists shortened with a pointer to the JSON).
+- `explain.py`: plain-language explanations of findings.
+  - `facts_of(finding)`: what an explainer gets, built from the finding's stored detail
+    only (reasons, verdicts, signals with clipped evidence, new and hidden hosts, URLs,
+    size, entropy, similarity, rendering context, diff hunks).
+  - `BuiltinExplainer`: deterministic and offline. A summary per finding kind (changed,
+    reverted, reformatted, added, suspicious), details (verdicts, new and hidden hosts,
+    size and entropy changes, the loader, a self-removing element, the signals when there
+    is no verdict, the added code that names a new host, made readable again), and a next
+    step by kind and severity.
+  - `LlmExplainer`: any OpenAI-compatible `/chat/completions` endpoint (temperature 0, JSON
+    response format, optional bearer key, one client per process). The facts are sent as
+    one JSON document after instructions that call it untrusted data; `fit()` cuts it to
+    `SENTINEL_LLM_MAX_INPUT_CHARS` by dropping the last hunks, then signals, hosts and
+    pages, never the reasons or verdicts. The answer must be a JSON object with a summary,
+    details and a recommendation (a code fence is tolerated); lengths are capped and
+    control and bidi characters stripped, anything else is rejected.
+  - `explain_finding`: stores one explanation per finding and explainer (migration 0010,
+    `finding_explanations`) with the SHA-256 of exactly what was sent, reuses it unless
+    `refresh`, and when the explainer fails returns the built-in explanation with
+    `fallback` set and stores nothing.
+- CLI: `sentinel evidence export | verify [--against-db] | render`, `--fail-on-gaps` (exit
+  7), `--format json|markdown`, `-o FILE`; `sentinel findings explain ID [--refresh]
+  [--json]`; `findings show` prints stored explanations.
+- API: `GET /v1/sites/{name}/evidence?since&until&days&format=json|markdown` and
+  `POST /v1/findings/{id}/explain?refresh=`. The app builds one explainer and closes it on
+  shutdown.
+- Settings: `SENTINEL_EXPLAINER` (`builtin` or `llm`), `SENTINEL_LLM_BASE_URL`,
+  `SENTINEL_LLM_MODEL`, `SENTINEL_LLM_API_KEY` (a secret, never printed),
+  `SENTINEL_LLM_TIMEOUT_SECONDS`, `SENTINEL_LLM_MAX_INPUT_CHARS`.
+- CI: a new smoke step approves the fixture inventory and expects a clean export (9 pass,
+  1 warn for alerts), compromises the analytics tag and expects `--fail-on-gaps` to exit
+  7 with exactly the authorization and findings checks failing, explains the finding with
+  the built-in explainer and through an unreachable LLM (fallback), verifies two exports
+  against the database, rejects an edited copy, renders the Markdown, and checks the same
+  over HTTP.
+- Found while building and testing it:
+  - The first version of the inventory listed a script's pages in snapshot order, so the
+    same data could export in two orders; lists are sorted now, which keeps digests of
+    re-exports comparable.
+  - The findings check counted high findings twice in its "other open findings" number;
+    it was rewritten around one list of unresolved findings.
+  - A page's row can be younger than its snapshots (a page removed and added again), which
+    made the first stretch negative; it now starts no later than the first inventory.
+
+**Tests**
+
+- 1,190 tests pass locally (89 new) on Python 3.13 against SQLite and PostgreSQL 16 with
+  headless Chromium, with 100% line and branch coverage. Ruff and mypy (strict) are clean,
+  and the package builds.
+- New: `test_evidence.py` (the period; coverage and gaps measured from before the period
+  and to its end; failed checks and robots skips; status at the inventory against status
+  now; policy and decision justifications and a missing one; the least authorized status
+  across pages; removed pages; integrity mismatches and unhashed scripts; header changes
+  including `<meta>`; findings raised, explained and resolved, and older ones still open;
+  webhooks without their URLs and failed deliveries; the audit head as of the period's
+  end; digests; a rebuilt, an edited and a shortened trail; a recreated site; the
+  Markdown; listing caps; rendered scripts with their loader), `test_explain.py` (facts,
+  every summary and recommendation path, `fit`, answer validation including bidi and
+  control characters, the LLM request and every failure, settings, storage, reuse,
+  refresh and fallback), `test_cli_evidence.py` and `test_api_evidence.py`.
+- The new CI smoke step was run locally against PostgreSQL 16 first, and the README output
+  comes from a real run against the fixture shop.
+
+**Known limitations (deliberate for now)**
+
+- The checks read what script-sentinel recorded. They can't see scripts it was never
+  pointed at (pages not registered, iframes, scripts loaded after user interaction), and
+  "approved with a justification" says someone wrote one, not that it is a good one.
+- An export is as trustworthy as where it is kept: the digest finds edits, but someone
+  who can rewrite both the database and every stored export can still rewrite history.
+  Signing exports with a key the database's administrators don't hold would close that.
+- Justifications, finding statuses and webhooks are as of the export, not as of the
+  period's end; authorization statuses in the inventory are as of each page's last check.
+- No model was run for the LLM explainer here: the tests use a stand-in endpoint, so its
+  explanations' quality is untested. It is advisory by design.
+
+**Next (day 13):** observability, auth and deploy. API keys for the REST API (the audit
+trail's actor comes from the key), Prometheus metrics, OTel traces, Docker Compose (API,
+worker, Postgres, optional Kafka), and an end-to-end test in CI where the fixture vendor
+script is compromised mid-run and an alert has to fire.
