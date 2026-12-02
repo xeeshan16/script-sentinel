@@ -16,11 +16,13 @@ from script_sentinel import __version__
 from script_sentinel.api import alerts as alerts_api
 from script_sentinel.api import authorization as authorization_api
 from script_sentinel.api import csp as csp_api
+from script_sentinel.api import evidence as evidence_api
 from script_sentinel.api import findings as findings_api
 from script_sentinel.api import scans as scans_api
 from script_sentinel.api import sites as sites_api
 from script_sentinel.config import Settings
 from script_sentinel.db import make_engine, make_sessionmaker
+from script_sentinel.explain import Explainer
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
 from script_sentinel.ratelimit import RateLimiter
@@ -70,13 +72,17 @@ def create_app(
     transport: httpx.AsyncBaseTransport | None = None,
     publisher: Publisher | None = None,
     renderer: Renderer | None = None,
+    explainer: Explainer | None = None,
 ) -> FastAPI:
     """Build the app. ``transport`` replaces the network for page fetches, ``publisher``
-    the Kafka producer in kafka mode and ``renderer`` the configured renderer (tests)."""
+    the Kafka producer in kafka mode, and ``renderer`` and ``explainer`` the configured
+    ones (tests)."""
     settings = settings or Settings()
     limits = settings.fetch_limits()
     if renderer is None:
         renderer = settings.make_renderer()
+    if explainer is None:
+        explainer = settings.make_explainer()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -95,6 +101,7 @@ def create_app(
                 await sink.close()
             if renderer is not None:
                 await renderer.aclose()
+            await explainer.aclose()
             await engine.dispose()
 
     app = FastAPI(
@@ -108,6 +115,8 @@ def create_app(
     app.state.fetcher_factory = lambda: PageFetcher(limits, transport=transport)
     # One renderer (one browser, launched on first use) shared by the app's scans.
     app.state.renderer = renderer
+    # One explainer (one HTTP client, for an LLM) shared by the app's requests.
+    app.state.explainer = explainer
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
 
     @app.exception_handler(SiteError)
@@ -139,4 +148,5 @@ def create_app(
     app.include_router(findings_api.router)
     app.include_router(csp_api.router)
     app.include_router(alerts_api.router)
+    app.include_router(evidence_api.router)
     return app

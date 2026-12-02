@@ -23,6 +23,8 @@ from script_sentinel import (
     authorization,
     csp_builder,
     csp_policy,
+    evidence,
+    explain,
     findings,
     heuristics,
     outbox,
@@ -1630,12 +1632,19 @@ def findings_show(
     """Show a finding with its evidence: for a change, the diff and what it references."""
     parsed = _finding_id(finding_id)
 
-    async def work(session: AsyncSession) -> tuple[Finding, str]:
-        return await findings.get_finding(session, parsed)
+    async def work(session: AsyncSession) -> tuple[Finding, str, list[explain.Explanation]]:
+        finding, site = await findings.get_finding(session, parsed)
+        stored = await explain.stored_explanations(session, [finding.id])
+        return finding, site, stored.get(finding.id, [])
 
-    finding, site = _run(url, work)
+    finding, site, explanations = _run(url, work)
     if as_json:
-        typer.echo(json.dumps({**_finding_json(finding, detail=True), "site": site}, indent=2))
+        out = {
+            **_finding_json(finding, detail=True),
+            "site": site,
+            "explanations": [e.to_dict() for e in explanations],
+        }
+        typer.echo(json.dumps(out, indent=2))
         return
     detail = finding.detail
     typer.echo(f"finding {finding.id} ({site}): {finding.kind}, {finding.status.value}")
@@ -1653,6 +1662,8 @@ def findings_show(
             f"  {finding.status.value} by {finding.status_changed_by}"
             + (f": {finding.status_note}" if finding.status_note else "")
         )
+    for e in explanations:
+        typer.echo(f"  explained by {e.explainer} (advisory): {e.summary}")
     if "tokens" in detail:
         hunks = [Hunk.from_dict(h) for h in detail.get("hunks") or []]
         text = render_hunks(hunks, max_hunks=max_hunks, total=detail.get("hunk_count"))
@@ -1717,6 +1728,59 @@ def findings_reopen(
 ) -> None:
     """Reopen an acknowledged or resolved finding. Audited."""
     _set_finding(finding_id, FindingStatus.OPEN, note, actor, url)
+
+
+@findings_app.command("explain")
+def findings_explain(
+    finding_id: Annotated[str, typer.Argument(metavar="FINDING_ID")],
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ask the explainer again instead of reusing.")
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Explain a finding in plain language (SENTINEL_EXPLAINER: builtin or llm). Stored.
+
+    Advisory: the severity and verdicts come from the rules and are never changed by it.
+    """
+    parsed = _finding_id(finding_id)
+    explainer = Settings().make_explainer()
+
+    async def work(session: AsyncSession) -> explain.Result:
+        try:
+            return await explain.explain_finding(session, parsed, explainer, refresh=refresh)
+        finally:
+            await explainer.aclose()
+
+    result = _run(url, work)
+    e = result.explanation
+    if as_json:
+        out = {
+            "finding_id": str(result.finding.id),
+            "site": result.site_name,
+            "cached": result.cached,
+            **e.to_dict(),
+        }
+        typer.echo(json.dumps(out, indent=2))
+        return
+    if e.fallback:
+        typer.secho(
+            f"note: {explainer.name} failed ({e.fallback}); this is the built-in explanation",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    finding = result.finding
+    typer.echo(f"finding {finding.id} ({result.site_name}): {finding.kind}, {finding.status.value}")
+    _finding_line(finding)
+    stored = (
+        f"stored {e.created_at:%Y-%m-%d %H:%M:%S}Z" + (", reused" if result.cached else "")
+        if e.created_at
+        else "not stored"
+    )
+    typer.echo(f"  explained by {e.explainer} ({stored}); advisory, the severity is the rules'")
+    typer.echo("")
+    for line in explain.lines(e):
+        typer.echo(f"  {line}")
 
 
 _CONTENT_TYPES = {
@@ -2858,3 +2922,144 @@ def worker_run(
             await engine.dispose()
 
     asyncio.run(main())
+
+
+# --- Evidence -----------------------------------------------------------------------------
+
+evidence_app = typer.Typer(
+    help="Export PCI DSS 6.4.3 / 11.6.1-style evidence, and verify an export later.",
+    no_args_is_help=True,
+)
+app.add_typer(evidence_app, name="evidence")
+
+# `sentinel evidence export --fail-on-gaps` exits with this when a check fails.
+EXIT_EVIDENCE_GAPS = 7
+
+
+def _when(value: str | None, option: str) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        typer.secho(
+            f"error: {option} takes an ISO date or time, e.g. 2026-11-01 or "
+            f"2026-11-01T00:00:00+04:00 (got {value!r})",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
+
+
+def _load_document(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        typer.secho(f"error: can't read {path}: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+
+
+def _check_counts(doc: dict[str, Any]) -> str:
+    result = doc["result"]
+    return f"{result['pass']} pass, {result['warn']} warn, {result['fail']} fail"
+
+
+@evidence_app.command("export")
+def evidence_export(
+    site: str,
+    since: Annotated[
+        str | None, typer.Option(help="Start of the period (ISO; no timezone means UTC).")
+    ] = None,
+    until: Annotated[str | None, typer.Option(help="End of the period (default: now).")] = None,
+    days: Annotated[
+        int,
+        typer.Option(min=1, max=evidence.MAX_DAYS, help="Length of the period without --since."),
+    ] = evidence.DEFAULT_DAYS,
+    output_format: Annotated[
+        evidence.Format, typer.Option("--format", help="JSON (verifiable) or a Markdown report.")
+    ] = evidence.Format.JSON,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write to this file instead of stdout.")
+    ] = None,
+    fail_on_gaps: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-gaps", help=f"Exit {EXIT_EVIDENCE_GAPS} when any check fails (CI gates)."
+        ),
+    ] = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Export a site's evidence for a period: pages, inventory, scans, findings, alerts,
+    the audit trail's head, and pass/warn/fail checks."""
+    start, end = _when(since, "--since"), _when(until, "--until")
+
+    async def work(session: AsyncSession) -> dict[str, Any]:
+        return await evidence.build(session, site, since=start, until=end, days=days)
+
+    doc = _run(url, work)
+    if output_format is evidence.Format.JSON:
+        text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    else:
+        text = evidence.render_markdown(doc)
+    if output is None:
+        typer.echo(text, nl=False)
+    else:
+        output.write_text(text, encoding="utf-8")
+        typer.echo(
+            f"wrote {output_format.value} evidence for {site} "
+            f"({doc['period']['since'][:10]} to {doc['period']['until'][:10]}) to {output}: "
+            f"{_check_counts(doc)}; digest {doc['digest']['value']}"
+        )
+    if fail_on_gaps and evidence.has_failures(doc):
+        raise typer.Exit(code=EXIT_EVIDENCE_GAPS)
+
+
+@evidence_app.command("verify")
+def evidence_verify(
+    path: Annotated[Path, typer.Argument(metavar="FILE", help="A JSON evidence export.")],
+    against_db: Annotated[
+        bool,
+        typer.Option(
+            "--against-db",
+            help="Also check the database still holds the exported audit head, unchanged.",
+        ),
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Check an export's digest (and, with --against-db, the audit trail). Exits 1 on a
+    problem."""
+    doc = _load_document(path)
+    problems = evidence.verify_document(doc)
+    if not problems and against_db:
+
+        async def work(session: AsyncSession) -> list[str]:
+            return await evidence.verify_against(session, doc)
+
+        problems = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps({"file": str(path), "ok": not problems, "problems": problems}))
+    elif problems:
+        for problem in problems:
+            typer.secho(f"{path}: {problem}", fg=typer.colors.RED, err=True)
+    else:
+        checked = " and the database still holds its audit head" if against_db else ""
+        typer.echo(
+            f"{path}: digest verified{checked} ({doc['site']['name']}, {_check_counts(doc)})"
+        )
+    if problems:
+        raise typer.Exit(code=1)
+
+
+@evidence_app.command("render")
+def evidence_render(
+    path: Annotated[Path, typer.Argument(metavar="FILE", help="A JSON evidence export.")],
+) -> None:
+    """Print the Markdown report of a saved JSON export (after checking its digest)."""
+    doc = _load_document(path)
+    problems = evidence.verify_document(doc)
+    if problems:
+        for problem in problems:
+            typer.secho(f"{path}: {problem}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    typer.echo(evidence.render_markdown(doc), nl=False)

@@ -38,6 +38,9 @@
   scan's findings, a failing schedule), with one **webhook delivery** per subscribed
   endpoint. The worker posts deliveries with retries, so an alert is never lost to a crash
   between committing a scan and sending a message, nor sent for a scan that rolled back.
+* A **finding explanation** is a finding put into plain language by an explainer (the
+  built-in one or an optional LLM, see explain.py), kept so it is written once and can go
+  into evidence exports. It is advisory: it never changes a finding's severity.
 * A **scan** is one pass over a site's pages. Each page it fetched gets a **page
   snapshot** (what happened and when), and each script found on that page gets a **script
   observation** with the attributes it had at that moment. Snapshots are kept even after a
@@ -457,6 +460,32 @@ class Finding(Base):
     status_changed_at: Mapped[datetime | None]
     status_changed_by: Mapped[str | None] = mapped_column(String(128))
     status_note: Mapped[str | None] = mapped_column(Text)
+
+
+class FindingExplanation(Base):
+    """A finding in plain language, as one explainer wrote it (see explain.py).
+
+    One row per finding and explainer (``builtin`` or ``llm:<model>``). ``input_sha256``
+    covers exactly what the explainer was given, so it is clear what an explanation was
+    based on.
+    """
+
+    __tablename__ = "finding_explanations"
+    __table_args__ = (
+        UniqueConstraint(
+            "finding_id", "explainer", name="uq_finding_explanations_finding_id_explainer"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    finding_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("findings.id", ondelete="CASCADE"))
+    explainer: Mapped[str] = mapped_column(String(160))
+    model: Mapped[str | None] = mapped_column(String(128))
+    summary: Mapped[str] = mapped_column(Text)
+    details: Mapped[list[str]] = mapped_column(default=list)
+    recommendation: Mapped[str] = mapped_column(Text)
+    input_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
 class Scan(Base):

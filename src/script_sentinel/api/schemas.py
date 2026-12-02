@@ -976,3 +976,23 @@ class AlertOut(BaseModel):
 
 class AlertList(BaseModel):
     alerts: list[AlertOut]
+
+
+class ExplanationOut(BaseModel):
+    finding_id: uuid.UUID
+    site: str
+    explainer: str = Field(examples=["builtin", "llm:qwen2.5-coder:7b"])
+    model: str | None
+    summary: str
+    details: list[str]
+    recommendation: str
+    input_sha256: str = Field(description="SHA-256 of exactly what the explainer was given.")
+    created_at: datetime | None = Field(description="When it was stored; null if not stored.")
+    cached: bool = Field(description="Read back from the database rather than written now.")
+    fallback: str | None = Field(
+        description="Why the configured explainer failed, when this is the built-in "
+        "explanation instead (it isn't stored, so the next request tries again)."
+    )
+    advisory: Literal[True] = Field(
+        default=True, description="Explanations never change a finding's severity."
+    )

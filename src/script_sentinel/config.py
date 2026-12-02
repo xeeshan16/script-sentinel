@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from script_sentinel import __version__
 
 if TYPE_CHECKING:
+    from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
@@ -213,6 +214,31 @@ class Settings(BaseSettings):
         description="The browser's User-Agent. Unset keeps the browser's own, so pages that "
         "serve different code to crawlers serve the rendered page what browsers get.",
     )
+    explainer: Literal["builtin", "llm"] = Field(
+        default="builtin",
+        description="Who explains findings in plain language. builtin: deterministic, from "
+        "the finding's evidence only, no network. llm: an OpenAI-compatible chat completions "
+        "endpoint (a local Ollama, vLLM or llama.cpp server, or a hosted one); it is "
+        "advisory and falls back to builtin when the endpoint fails.",
+    )
+    llm_base_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="The endpoint's base URL, e.g. http://localhost:11434/v1 for Ollama.",
+    )
+    llm_model: str | None = Field(default=None, max_length=128, description="The model name.")
+    llm_api_key: SecretStr | None = Field(
+        default=None, description="Sent as a bearer token, if the endpoint needs one."
+    )
+    llm_timeout_seconds: float = Field(
+        default=60.0, gt=0, le=600, description="Deadline for one explanation request."
+    )
+    llm_max_input_chars: int = Field(
+        default=12_000,
+        ge=1_000,
+        le=200_000,
+        description="Cap on the evidence sent to the model (the diff hunks are cut first).",
+    )
 
     @model_validator(mode="after")
     def _consistent(self) -> Settings:
@@ -236,6 +262,8 @@ class Settings(BaseSettings):
             )
         if self.csp_ingest_mode == "kafka" and not self.kafka_bootstrap_servers:
             raise ValueError("csp_ingest_mode=kafka needs kafka_bootstrap_servers")
+        if self.explainer == "llm" and not (self.llm_base_url and self.llm_model):
+            raise ValueError("explainer=llm needs llm_base_url and llm_model")
         return self
 
     def ingest_limits(self) -> IngestLimits:
@@ -278,6 +306,25 @@ class Settings(BaseSettings):
                 browser_path=self.render_browser_path,
                 user_agent=self.render_user_agent,
             )
+        )
+
+    def make_explainer(self) -> Explainer:
+        """The configured explainer. The caller closes it."""
+        from script_sentinel.explain import BuiltinExplainer, LlmExplainer, LlmLimits
+
+        if self.explainer == "builtin":
+            return BuiltinExplainer()
+        # Both are checked by _consistent.
+        assert self.llm_base_url is not None
+        assert self.llm_model is not None
+        return LlmExplainer(
+            self.llm_base_url,
+            self.llm_model,
+            api_key=self.llm_api_key.get_secret_value() if self.llm_api_key else None,
+            limits=LlmLimits(
+                timeout_seconds=self.llm_timeout_seconds,
+                max_input_chars=self.llm_max_input_chars,
+            ),
         )
 
     def fetch_limits(self) -> FetchLimits:
