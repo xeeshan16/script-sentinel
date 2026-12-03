@@ -16,6 +16,8 @@ from typing import Any
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from prometheus_client import REGISTRY
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -481,6 +483,45 @@ async def test_retries_back_off_then_fail(maker: async_sessionmaker[AsyncSession
     async with maker() as session, session.begin():
         with pytest.raises(sites.ConflictError, match="already delivered"):
             await webhooks.retry_delivery(session, delivery_id)
+
+
+async def test_attempts_are_counted_and_traced_without_the_url(
+    maker: async_sessionmaker[AsyncSession], spans: InMemorySpanExporter
+) -> None:
+    def count(outcome: str) -> float:
+        value = REGISTRY.get_sample_value("sentinel_webhook_attempts_total", {"outcome": outcome})
+        return value or 0.0
+
+    before = {o: count(o) for o in ("delivered", "retrying", "failed")}
+    clock = Clock()
+    await _setup(maker, clock, "ops", "audit", "pager")
+    sender = FakeSender(
+        SendResult(status_code=503, error="HTTP 503"),
+        SendResult(status_code=410, error="HTTP 410"),
+    )
+    stats = await _dispatcher(maker, sender, clock).dispatch()
+    assert (stats.delivered, stats.retrying, stats.failed) == (1, 1, 1)
+    assert {o: count(o) - before[o] for o in before} == {
+        "delivered": 1,
+        "retrying": 1,
+        "failed": 1,
+    }
+    traced = [s for s in spans.get_finished_spans() if s.name == "webhook.deliver"]
+    codes = sorted(str(dict(s.attributes or {})["http.response.status_code"]) for s in traced)
+    assert codes == ["200", "410", "503"]
+    assert sorted(s.status.status_code.name for s in traced) == ["ERROR", "ERROR", "UNSET"]
+    (batch,) = [s for s in spans.get_finished_spans() if s.name == "webhook.dispatch"]
+    assert batch.attributes == {"claimed": 3}
+    for span in traced:
+        assert span.parent is not None
+        assert span.parent.span_id == batch.context.span_id
+        assert span.attributes is not None
+        assert span.attributes["attempt"] == 1
+        assert not any(".test/hook" in str(v) for v in span.attributes.values())
+    # An idle poll leaves no trace.
+    spans.clear()
+    assert (await _dispatcher(maker, sender, clock).dispatch()).claimed == 0
+    assert spans.get_finished_spans() == ()
 
 
 async def test_retry_after_wins_when_longer(maker: async_sessionmaker[AsyncSession]) -> None:

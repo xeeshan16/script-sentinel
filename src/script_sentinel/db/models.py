@@ -267,6 +267,14 @@ class WebhookFormat(enum.StrEnum):
     SLACK = "slack"  # ``text`` and ``blocks`` only, for a Slack incoming webhook
 
 
+class ApiKeyRole(enum.StrEnum):
+    """What an API key may do; each role includes the ones before it."""
+
+    READER = "reader"  # read everything
+    OPERATOR = "operator"  # run scans and schedules, triage findings, test webhooks
+    ADMIN = "admin"  # change sites, pages, authorization decisions, policies and webhooks
+
+
 class DeliveryStatus(enum.StrEnum):
     PENDING = "pending"  # waiting for its first or next attempt
     DELIVERED = "delivered"  # the endpoint answered 2xx
@@ -861,6 +869,27 @@ class Webhook(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class ApiKey(Base):
+    """A credential for the REST API (see auth.py).
+
+    The token is shown once, when the key is created; only ``prefix`` (its public part,
+    used to find the row) and the SHA-256 of the whole token are stored. ``name`` is what
+    the audit trail records as the actor for changes made with the key.
+    """
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    role: Mapped[ApiKeyRole] = mapped_column(_enum(ApiKeyRole, "api_key_role"))
+    prefix: Mapped[str] = mapped_column(String(16), unique=True)
+    token_sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    expires_at: Mapped[datetime | None]
+    last_used_at: Mapped[datetime | None]
+    revoked_at: Mapped[datetime | None]
 
 
 class OutboxEvent(Base):

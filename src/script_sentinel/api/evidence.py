@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from script_sentinel import evidence, explain
+from script_sentinel.api.auth import Operator, Reader
 from script_sentinel.api.schemas import ErrorOut, ExplanationOut
 from script_sentinel.api.sites import Session
 
@@ -30,6 +31,7 @@ _ERRORS: dict[int | str, dict[str, object]] = {404: {"model": ErrorOut}, 422: {"
     response_class=Response,
 )
 async def export_evidence(
+    who: Reader,
     name: str,
     session: Session,
     since: datetime | None = None,
@@ -59,7 +61,7 @@ async def export_evidence(
 
 @router.post("/v1/findings/{finding_id}/explain", responses=_ERRORS)
 async def explain_finding(
-    finding_id: uuid.UUID, request: Request, session: Session, refresh: bool = False
+    who: Operator, finding_id: uuid.UUID, request: Request, session: Session, refresh: bool = False
 ) -> ExplanationOut:
     """The finding in plain language, from the configured explainer.
 

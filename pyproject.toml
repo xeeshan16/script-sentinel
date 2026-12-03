@@ -21,8 +21,10 @@ classifiers = [
 dependencies = [
     "alembic>=1.14",
     "asyncpg>=0.30",
-    "fastapi>=0.121",
+    "fastapi>=0.142",
     "httpx>=0.28",
+    "opentelemetry-api>=1.28",
+    "prometheus-client>=0.21",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
     "sqlalchemy[asyncio]>=2.0.36",
@@ -40,12 +42,18 @@ kafka = [
 render = [
     "playwright>=1.48",
 ]
+otel = [
+    "opentelemetry-exporter-otlp-proto-http>=1.28",
+    "opentelemetry-sdk>=1.28",
+]
 
 [dependency-groups]
 dev = [
     "aiokafka>=0.12",
     "aiosqlite>=0.20",
     "mypy>=1.13",
+    "opentelemetry-exporter-otlp-proto-http>=1.28",
+    "opentelemetry-sdk>=1.28",
     "playwright>=1.48",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

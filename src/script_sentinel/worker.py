@@ -37,6 +37,7 @@ from script_sentinel.config import Settings
 from script_sentinel.db import make_sessionmaker
 from script_sentinel.db.models import PageSnapshot, Scan, ScanStatus, ScanTrigger, Site, utcnow
 from script_sentinel.fetch import PageFetcher
+from script_sentinel.metrics import WORKER_TICKS
 from script_sentinel.render import Renderer
 from script_sentinel.sites import SiteError
 from script_sentinel.webhooks import Dispatcher, DispatchStats, HttpSender, Sender
@@ -209,6 +210,8 @@ class Worker:
 
     async def tick(self) -> TickStats:
         """Run the due scans, then post the due deliveries (including ones just raised)."""
+        # No span for the tick itself: an idle poll every few seconds would bury the traces
+        # that matter. Each scan is a trace of its own, and so is each batch of deliveries.
         stats = TickStats()
         stats.scans = await self.scan_due()
         stats.deliveries = await self.dispatcher.drain(limit=self._delivery_batch)
@@ -236,8 +239,10 @@ class Worker:
             try:
                 stats = await self.tick()
             except Exception:
+                WORKER_TICKS.labels("error").inc()
                 log.exception("worker tick failed; retrying after %.0fs", poll_seconds)
             else:
+                WORKER_TICKS.labels("ok").inc()
                 ticks += 1
                 if on_tick is not None:
                     on_tick(stats)

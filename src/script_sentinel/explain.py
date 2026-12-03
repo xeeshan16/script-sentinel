@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from script_sentinel import findings
 from script_sentinel.db.models import Finding, FindingExplanation, FindingKind, Severity, utcnow
 from script_sentinel.heuristics import RULES
+from script_sentinel.telemetry import tracer
 
 BUILTIN = "builtin"
 
@@ -581,11 +582,15 @@ async def explain_finding(
     if row is not None and not refresh:
         return Result(Explanation.of(row), finding, site_name, cached=True)
     facts = facts_of(finding)
-    try:
-        explanation = await explainer.explain(facts)
-    except ExplainError as exc:
-        fallback = replace(BuiltinExplainer().explain_now(facts), fallback=str(exc))
-        return Result(fallback, finding, site_name, cached=False)
+    with tracer.start_as_current_span(
+        "finding.explain", attributes={"sentinel.explainer": explainer.name}
+    ) as span:
+        try:
+            explanation = await explainer.explain(facts)
+        except ExplainError as exc:
+            span.set_attribute("sentinel.fallback", True)
+            fallback = replace(BuiltinExplainer().explain_now(facts), fallback=str(exc))
+            return Result(fallback, finding, site_name, cached=False)
     now = clock()
     if row is None:
         row = FindingExplanation(id=uuid.uuid4(), finding_id=finding.id, explainer=explainer.name)

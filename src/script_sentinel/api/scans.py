@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, Response, status
 
 from script_sentinel import findings, scanner, versions
+from script_sentinel.api.auth import Operator, Reader
 from script_sentinel.api.schemas import (
     ErrorOut,
     FindingOut,
@@ -137,7 +138,7 @@ def script_out(script: Script, script_versions: list[ScriptVersion]) -> dict[str
 
 @router.post("/v1/sites/{name}/scans", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
 async def run_scan(
-    name: str, request: Request, session: Session, settings: AppSettings
+    who: Operator, name: str, request: Request, session: Session, settings: AppSettings
 ) -> ScanDetail:
     """Scan every page of the site now and return what was found.
 
@@ -158,20 +159,20 @@ async def run_scan(
 
 @router.get("/v1/sites/{name}/scans", responses=_ERRORS)
 async def list_scans(
-    name: str, session: Session, limit: Annotated[int, Query(ge=1, le=200)] = 20
+    who: Reader, name: str, session: Session, limit: Annotated[int, Query(ge=1, le=200)] = 20
 ) -> ScanList:
     scans = await scanner.list_scans(session, name, limit=limit)
     return ScanList(site=name, scans=[ScanOut.model_validate(s) for s in scans])
 
 
 @router.get("/v1/scans/{scan_id}", responses=_ERRORS)
-async def get_scan(scan_id: uuid.UUID, session: Session) -> ScanDetail:
+async def get_scan(who: Reader, scan_id: uuid.UUID, session: Session) -> ScanDetail:
     scan, site_name = await scanner.get_scan(session, scan_id)
     return _detail(scan, site_name, await findings.scan_findings(session, scan_id))
 
 
 @router.get("/v1/sites/{name}/scripts", responses=_ERRORS)
-async def list_scripts(name: str, session: Session) -> ScriptList:
+async def list_scripts(who: Reader, name: str, session: Session) -> ScriptList:
     """The site's script inventory, each with its current version and SRI value."""
     scripts = await scanner.list_scripts(session, name)
     by_script = await versions.versions_by_script(session, [s.id for s in scripts])
@@ -182,7 +183,9 @@ async def list_scripts(name: str, session: Session) -> ScriptList:
 
 
 @router.get("/v1/sites/{name}/scripts/{script_id}", responses=_ERRORS)
-async def get_script(name: str, script_id: uuid.UUID, session: Session) -> ScriptDetail:
+async def get_script(
+    who: Reader, name: str, script_id: uuid.UUID, session: Session
+) -> ScriptDetail:
     """One script with every body it has served (its version history)."""
     script = await versions.get_script(session, name, script_id)
     history = (await versions.versions_by_script(session, [script.id]))[script.id]
@@ -206,7 +209,7 @@ _CONTENT_HEADERS = {
     response_class=Response,
 )
 async def get_version_content(
-    name: str, script_id: uuid.UUID, version_id: uuid.UUID, session: Session
+    who: Reader, name: str, script_id: uuid.UUID, version_id: uuid.UUID, session: Session
 ) -> Response:
     """The body of one version as text (served as ``text/plain``, never as JavaScript)."""
     version = await versions.get_version(session, name, script_id, version_id)

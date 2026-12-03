@@ -69,9 +69,11 @@ from script_sentinel.db.models import (
 )
 from script_sentinel.fetch import FetchResult, PageFetcher, ScriptFetchResult
 from script_sentinel.inventory import PageInventory, ParsedScript, inline_locator, parse_scripts
+from script_sentinel.metrics import FINDINGS, SCAN_DURATION, SCANS
 from script_sentinel.render import Renderer, RenderResult, merge_rendered, unavailable
 from script_sentinel.sites import NotFoundError, ValidationError, get_site, list_pages
 from script_sentinel.sri import check_integrity_digests
+from script_sentinel.telemetry import tracer
 from script_sentinel.versions import BodyDigest, VersionRecorder, digest_body
 
 
@@ -194,7 +196,13 @@ async def fetch_pages(
     async def one(page: Page) -> PageResult:
         async with semaphore:
             fetched_at = clock()
-            result = await fetcher.fetch_page(page.url, origins, respect_robots=site.respect_robots)
+            with tracer.start_as_current_span(
+                "page.fetch", attributes={"url.full": page.url}
+            ) as span:
+                result = await fetcher.fetch_page(
+                    page.url, origins, respect_robots=site.respect_robots
+                )
+                span.set_attribute("sentinel.outcome", result.outcome.value)
         if result.outcome is not SnapshotOutcome.OK or result.text is None:
             return PageResult(page.id, page.url, page.payment_page, result, None, fetched_at)
         # Relative URLs resolve against where the page ended up after redirects.
@@ -205,7 +213,11 @@ async def fetch_pages(
         if renderer is None:
             rendered = unavailable(page_url)
         else:
-            rendered = await renderer.render(page_url, origins)
+            with tracer.start_as_current_span(
+                "page.render", attributes={"url.full": page_url}
+            ) as span:
+                rendered = await renderer.render(page_url, origins)
+                span.set_attribute("sentinel.render_status", rendered.status.value)
         added = 0
         if rendered.status is RenderStatus.OK:
             added = merge_rendered(inventory, rendered).added
@@ -517,6 +529,12 @@ async def record_scan(
     # Alerts and the schedule move in the scan's own transaction (the outbox pattern).
     await outbox.findings_raised(session, site, scan, raised, clock=clock)
     await schedule.note_scan(session, site, scan, clock=clock)
+    SCANS.labels(trigger.value, scan.status.value).inc()
+    SCAN_DURATION.labels(trigger.value).observe(
+        max(0.0, (scan.finished_at - started_at).total_seconds())
+    )
+    for finding in raised:
+        FINDINGS.labels(str(finding.kind), str(finding.severity)).inc()
     return scan
 
 
@@ -535,27 +553,38 @@ async def scan_site(
     The caller owns the transaction. Reads happen up front, the network phase (pages, then
     the external scripts they reference) holds no locks, and all writes happen at the end.
     """
-    site = await get_site(session, site_name)
-    pages = await list_pages(session, site_name)
-    if not pages:
-        raise ValidationError(
-            f"site {site_name!r} has no pages to scan; add one with: "
-            f"sentinel pages add {site_name} URL"
-        )
-    started_at = clock()
-    results = await fetch_pages(
-        site, pages, fetcher, renderer=renderer, concurrency=concurrency, clock=clock
-    )
-    scripts = await fetch_scripts(results, fetcher, concurrency=concurrency, clock=clock)
-    return await record_scan(
-        session,
-        site,
-        results,
-        trigger=trigger,
-        started_at=started_at,
-        scripts=scripts,
-        clock=clock,
-    )
+    with tracer.start_as_current_span(
+        "scan", attributes={"sentinel.site": site_name, "sentinel.trigger": trigger.value}
+    ) as span:
+        site = await get_site(session, site_name)
+        pages = await list_pages(session, site_name)
+        if not pages:
+            raise ValidationError(
+                f"site {site_name!r} has no pages to scan; add one with: "
+                f"sentinel pages add {site_name} URL"
+            )
+        started_at = clock()
+        with tracer.start_as_current_span("scan.fetch_pages", attributes={"pages": len(pages)}):
+            results = await fetch_pages(
+                site, pages, fetcher, renderer=renderer, concurrency=concurrency, clock=clock
+            )
+        with tracer.start_as_current_span("scan.fetch_scripts") as fetching:
+            scripts = await fetch_scripts(results, fetcher, concurrency=concurrency, clock=clock)
+            fetching.set_attribute("scripts", len(scripts))
+        with tracer.start_as_current_span("scan.record"):
+            scan = await record_scan(
+                session,
+                site,
+                results,
+                trigger=trigger,
+                started_at=started_at,
+                scripts=scripts,
+                clock=clock,
+            )
+        span.set_attribute("sentinel.scan_id", str(scan.id))
+        span.set_attribute("sentinel.scan_status", scan.status.value)
+        span.set_attribute("sentinel.findings_new", scan.findings_new)
+        return scan
 
 
 async def list_scans(session: AsyncSession, site_name: str, *, limit: int = 20) -> list[Scan]:

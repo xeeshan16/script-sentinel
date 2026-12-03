@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from script_sentinel import findings, heuristics, versions
+from script_sentinel.api.auth import Operator, Principal, Reader
 from script_sentinel.api.schemas import (
     DiffOut,
     ErrorOut,
@@ -34,6 +35,7 @@ def _detail(finding: Finding, site_name: str) -> FindingDetail:
 
 @router.get("/v1/sites/{name}/findings", responses=_ERRORS)
 async def list_findings(
+    who: Reader,
     name: str,
     session: Session,
     status: FindingStatus | None = None,
@@ -56,46 +58,51 @@ async def list_findings(
 
 
 @router.get("/v1/findings/{finding_id}", responses=_ERRORS)
-async def get_finding(finding_id: uuid.UUID, session: Session) -> FindingDetail:
+async def get_finding(who: Reader, finding_id: uuid.UUID, session: Session) -> FindingDetail:
     """One finding with its evidence (for a change: the diff and what it references)."""
     finding, site_name = await findings.get_finding(session, finding_id)
     return _detail(finding, site_name)
 
 
 async def _set(
-    session: Session, finding_id: uuid.UUID, status: FindingStatus, body: FindingStatusIn
+    session: Session,
+    finding_id: uuid.UUID,
+    status: FindingStatus,
+    body: FindingStatusIn,
+    who: Principal,
 ) -> FindingDetail:
     finding, site_name = await findings.set_status(
-        session, finding_id, status, actor=body.actor, note=body.note
+        session, finding_id, status, actor=who.actor(body.actor), note=body.note
     )
     return _detail(finding, site_name)
 
 
 @router.post("/v1/findings/{finding_id}/acknowledge", responses=_ERRORS)
 async def acknowledge_finding(
-    finding_id: uuid.UUID, body: FindingStatusIn, session: Session
+    who: Operator, finding_id: uuid.UUID, body: FindingStatusIn, session: Session
 ) -> FindingDetail:
     """Someone is looking at it. Recorded in the audit trail."""
-    return await _set(session, finding_id, FindingStatus.ACKNOWLEDGED, body)
+    return await _set(session, finding_id, FindingStatus.ACKNOWLEDGED, body, who)
 
 
 @router.post("/v1/findings/{finding_id}/resolve", responses=_ERRORS)
 async def resolve_finding(
-    finding_id: uuid.UUID, body: FindingStatusIn, session: Session
+    who: Operator, finding_id: uuid.UUID, body: FindingStatusIn, session: Session
 ) -> FindingDetail:
     """Close it with a note saying what was done. Recorded in the audit trail."""
-    return await _set(session, finding_id, FindingStatus.RESOLVED, body)
+    return await _set(session, finding_id, FindingStatus.RESOLVED, body, who)
 
 
 @router.post("/v1/findings/{finding_id}/reopen", responses=_ERRORS)
 async def reopen_finding(
-    finding_id: uuid.UUID, body: FindingStatusIn, session: Session
+    who: Operator, finding_id: uuid.UUID, body: FindingStatusIn, session: Session
 ) -> FindingDetail:
-    return await _set(session, finding_id, FindingStatus.OPEN, body)
+    return await _set(session, finding_id, FindingStatus.OPEN, body, who)
 
 
 @router.get("/v1/sites/{name}/scripts/{script_id}/diff", responses=_ERRORS)
 async def diff_script(
+    who: Reader,
     name: str,
     script_id: uuid.UUID,
     session: Session,
@@ -123,6 +130,7 @@ async def diff_script(
 
 @router.get("/v1/sites/{name}/scripts/{script_id}/inspect", responses=_ERRORS)
 async def inspect_script(
+    who: Reader,
     name: str,
     script_id: uuid.UUID,
     session: Session,

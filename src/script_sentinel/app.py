@@ -8,7 +8,7 @@ from datetime import timedelta
 
 import httpx
 from fastapi import FastAPI, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -20,11 +20,13 @@ from script_sentinel.api import evidence as evidence_api
 from script_sentinel.api import findings as findings_api
 from script_sentinel.api import scans as scans_api
 from script_sentinel.api import sites as sites_api
+from script_sentinel.api.middleware import MetricsMiddleware, telemetry_config
 from script_sentinel.config import Settings
 from script_sentinel.db import make_engine, make_sessionmaker
 from script_sentinel.explain import Explainer
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
+from script_sentinel.metrics import INGEST, exposition
 from script_sentinel.ratelimit import RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
@@ -94,8 +96,11 @@ def create_app(
         try:
             if sink is not None:
                 await sink.start()
+                INGEST.track(sink)
             yield
         finally:
+            if sink is not None:
+                INGEST.untrack(sink)
             # Flush or close the sink while the database is still there.
             if sink is not None:
                 await sink.close()
@@ -109,8 +114,10 @@ def create_app(
         version=__version__,
         summary="Integrity monitoring for the third-party scripts your pages load.",
         lifespan=lifespan,
+        telemetry=telemetry_config(),
     )
     app.state.settings = settings
+    app.add_middleware(MetricsMiddleware)
     # A fresh fetcher per scan, so each scan reads robots.txt again.
     app.state.fetcher_factory = lambda: PageFetcher(limits, transport=transport)
     # One renderer (one browser, launched on first use) shared by the app's scans.
@@ -141,6 +148,14 @@ def create_app(
                 content={"status": "unavailable", "database": type(exc).__name__},
             )
         return JSONResponse({"status": "ok", "database": "ok"})
+
+    if settings.metrics_enabled:
+
+        @app.get("/metrics", tags=["health"], include_in_schema=False)
+        async def metrics() -> Response:
+            """Prometheus metrics (see metrics.py: no label names a site or a key)."""
+            body, content_type = exposition()
+            return Response(body, media_type=content_type)
 
     app.include_router(sites_api.router)
     app.include_router(scans_api.router)

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from script_sentinel import (
     __version__,
     audit,
+    auth,
     authorization,
     csp_builder,
     csp_policy,
@@ -40,6 +41,8 @@ from script_sentinel.config import Settings
 from script_sentinel.csp_reports import PayloadError, UnsupportedContentTypeError
 from script_sentinel.db import make_engine, make_sessionmaker
 from script_sentinel.db.models import (
+    ApiKey,
+    ApiKeyRole,
     ApprovalScope,
     AuthorizationEvent,
     AuthorizationStatus,
@@ -191,9 +194,21 @@ def serve(
     import uvicorn
 
     from script_sentinel.app import create_app
+    from script_sentinel.telemetry import configure_tracing
 
     settings = Settings()
-    uvicorn.run(create_app(settings), host=host, port=port, log_level=settings.log_level)
+    provider = configure_tracing(settings)
+    if settings.auth_mode == "off":
+        typer.secho(
+            "warning: SENTINEL_AUTH_MODE=off: the API accepts requests without a key",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    try:
+        uvicorn.run(create_app(settings), host=host, port=port, log_level=settings.log_level)
+    finally:
+        if provider is not None:
+            provider.shutdown()
 
 
 @db_app.command("upgrade")
@@ -2885,6 +2900,19 @@ def worker_run(
             help="Seconds between ticks. Defaults to SENTINEL_WORKER_POLL_SECONDS.",
         ),
     ] = None,
+    metrics_port: Annotated[
+        int | None,
+        typer.Option(
+            "--metrics-port",
+            min=1,
+            max=65535,
+            help="Serve Prometheus metrics on this port. Defaults to "
+            "SENTINEL_WORKER_METRICS_PORT (unset: don't).",
+        ),
+    ] = None,
+    metrics_host: Annotated[
+        str, typer.Option("--metrics-host", help="Bind address for --metrics-port.")
+    ] = "127.0.0.1",
     as_json: JsonOutput = False,
     url: DatabaseURL = None,
 ) -> None:
@@ -2893,7 +2921,15 @@ def worker_run(
     Several workers can share one PostgreSQL database: advisory locks keep two from
     scanning the same site, and deliveries are claimed with SKIP LOCKED.
     """
+    from script_sentinel.telemetry import configure_tracing
+
     settings = Settings()
+    provider = configure_tracing(settings, service_name=f"{settings.otel_service_name}-worker")
+    port = metrics_port or settings.worker_metrics_port
+    if port is not None:
+        from prometheus_client import start_http_server
+
+        start_http_server(port, addr=metrics_host)
 
     async def main() -> None:
         engine = make_engine(_url(url), pool_pre_ping=True)
@@ -2921,7 +2957,11 @@ def worker_run(
             await worker.aclose()
             await engine.dispose()
 
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    finally:
+        if provider is not None:
+            provider.shutdown()
 
 
 # --- Evidence -----------------------------------------------------------------------------
@@ -3063,3 +3103,106 @@ def evidence_render(
             typer.secho(f"{path}: {problem}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
     typer.echo(evidence.render_markdown(doc), nl=False)
+
+
+# --- API keys -------------------------------------------------------------------------------
+
+keys_app = typer.Typer(
+    help="Issue and revoke API keys for the REST API (talks to the database directly).",
+    no_args_is_help=True,
+)
+app.add_typer(keys_app, name="keys")
+
+
+def _key_json(key: ApiKey) -> dict[str, Any]:
+    now = utcnow()
+    return {
+        "name": key.name,
+        "role": key.role.value,
+        "prefix": f"{auth.TOKEN_PREFIX}{key.prefix}",
+        "active": auth.is_active(key, now),
+        "created_at": _ts(key.created_at),
+        "expires_at": _ts(key.expires_at),
+        "last_used_at": _ts(key.last_used_at),
+        "revoked_at": _ts(key.revoked_at),
+    }
+
+
+@keys_app.command("create")
+def keys_create(
+    name: Annotated[str, typer.Argument(help="The key's name; the audit trail's actor.")],
+    role: Annotated[
+        ApiKeyRole,
+        typer.Option(
+            help="reader: read everything. operator: also run scans and schedules, triage "
+            "findings, test webhooks. admin: also change sites, pages, authorization "
+            "decisions, policies and webhooks."
+        ),
+    ] = ApiKeyRole.READER,
+    expires_in_days: Annotated[
+        int | None, typer.Option(min=1, max=3650, help="Expire the key after this many days.")
+    ] = None,
+    token_only: Annotated[
+        bool, typer.Option("--token-only", help="Print only the token (for scripts).")
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Issue a key and print its token. The token is shown once and never stored."""
+
+    async def work(session: AsyncSession) -> tuple[dict[str, Any], str]:
+        expires = timedelta(days=expires_in_days) if expires_in_days else None
+        key, token = await auth.create_key(session, name, role, expires_in=expires)
+        return _key_json(key), token
+
+    out, token = _run(url, work)
+    if token_only:
+        typer.echo(token)
+    elif as_json:
+        typer.echo(json.dumps({**out, "token": token}, indent=2))
+    else:
+        typer.echo(f"created {out['role']} key {out['name']!r}")
+        typer.echo(f"token: {token}")
+        typer.echo(
+            "Store it now; it is not shown again. Send it as 'Authorization: Bearer <token>'."
+        )
+
+
+@keys_app.command("list")
+def keys_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """List keys (never their tokens)."""
+
+    async def work(session: AsyncSession) -> list[dict[str, Any]]:
+        return [_key_json(k) for k in await auth.list_keys(session)]
+
+    rows = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        typer.echo("no API keys; create one with: sentinel keys create NAME --role admin")
+        return
+    for row in rows:
+        state = "active" if row["active"] else "REVOKED" if row["revoked_at"] else "EXPIRED"
+        used = row["last_used_at"] or "never"
+        typer.echo(
+            f"{row['name']:<24} {row['role']:<9} {state:<8} {row['prefix']}…  last used {used}"
+        )
+
+
+@keys_app.command("revoke")
+def keys_revoke(
+    name: Annotated[str, typer.Argument(help="The key to revoke.")],
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Revoke a key for good. Requests with it are refused from now on."""
+
+    async def work(session: AsyncSession) -> dict[str, Any]:
+        return _key_json(await auth.revoke_key(session, name))
+
+    out = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps(out, indent=2))
+    else:
+        typer.echo(f"revoked key {out['name']!r} at {out['revoked_at']}")

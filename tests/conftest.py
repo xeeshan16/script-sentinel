@@ -9,6 +9,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from script_sentinel.app import create_app
@@ -18,6 +22,32 @@ from script_sentinel.db import make_engine, make_sessionmaker, migrate
 # Integration tests against real PostgreSQL run when this is set (CI sets it); otherwise
 # the same tests run against SQLite only.
 POSTGRES_URL = os.environ.get("SENTINEL_TEST_DATABASE_URL")
+
+
+_SPANS = InMemorySpanExporter()
+
+
+@pytest.fixture
+def spans() -> Iterator[InMemorySpanExporter]:
+    """Spans finished during the test. A global tracer provider can be installed once per
+    process, so the first test that asks installs one and later ones clear it."""
+    if not isinstance(trace.get_tracer_provider(), TracerProvider):
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(_SPANS))
+        trace.set_tracer_provider(provider)
+    _SPANS.clear()
+    yield _SPANS
+    _SPANS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _auth_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests exercise what is behind the API key check, so they run with it off.
+
+    The checks themselves are tested in test_auth.py and test_api_auth.py, which turn them
+    on explicitly; the default for a real deployment is on.
+    """
+    monkeypatch.setenv("SENTINEL_AUTH_MODE", "off")
 
 
 @pytest.fixture

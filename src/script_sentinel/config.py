@@ -42,6 +42,41 @@ class Settings(BaseSettings):
         description="Scan interval for sites that don't set their own.",
     )
     log_level: Literal["debug", "info", "warning", "error"] = "info"
+    auth_mode: Literal["api_key", "off"] = Field(
+        default="api_key",
+        description="api_key: every /v1 request except the CSP report collector needs "
+        "'Authorization: Bearer <key>' (create keys with `sentinel keys create`), and the "
+        "audit trail's actor is the key's name. off: no authentication, and changes name "
+        "their actor in the request (only for local trials).",
+    )
+    metrics_enabled: bool = Field(
+        default=True, description="Serve Prometheus metrics at /metrics on the API."
+    )
+    worker_metrics_port: int | None = Field(
+        default=None,
+        ge=1,
+        le=65535,
+        description="Serve the worker's Prometheus metrics on this port (unset: don't).",
+    )
+    otel_exporter: Literal["off", "otlp", "console"] = Field(
+        default="off",
+        description="Where OpenTelemetry traces go. otlp: OTLP over HTTP, to "
+        "OTEL_EXPORTER_OTLP_ENDPOINT (default http://localhost:4318); console: stdout. "
+        "Needs pip install 'script-sentinel[otel]'.",
+    )
+    otel_service_name: str = Field(
+        default="script-sentinel",
+        min_length=1,
+        max_length=128,
+        description="The service.name resource attribute on traces.",
+    )
+    otel_sample_ratio: float = Field(
+        default=1.0,
+        ge=0,
+        le=1,
+        description="Share of new traces recorded; a request that arrives with a sampled "
+        "traceparent is always recorded.",
+    )
     user_agent: str = Field(
         default=DEFAULT_USER_AGENT,
         min_length=1,

@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from script_sentinel import audit, authorization, versions
+from script_sentinel.api.auth import Admin, Reader
 from script_sentinel.api.scans import script_out
 from script_sentinel.api.schemas import (
     ApproveIn,
@@ -58,7 +59,7 @@ def _changes(changes: list[authorization.Change]) -> list[StatusChangeOut]:
 
 @router.post("/v1/sites/{name}/scripts/{script_id}/approve", responses=_ERRORS)
 async def approve_script(
-    name: str, script_id: uuid.UUID, body: ApproveIn, session: Session
+    who: Admin, name: str, script_id: uuid.UUID, body: ApproveIn, session: Session
 ) -> ScriptDetail:
     """Approve a script with a written justification.
 
@@ -69,7 +70,7 @@ async def approve_script(
         session,
         name,
         script_id,
-        actor=body.actor,
+        actor=who.actor(body.actor),
         justification=body.justification,
         scope=body.scope,
     )
@@ -78,34 +79,36 @@ async def approve_script(
 
 @router.post("/v1/sites/{name}/scripts/{script_id}/reject", responses=_ERRORS)
 async def reject_script(
-    name: str, script_id: uuid.UUID, body: RejectIn, session: Session
+    who: Admin, name: str, script_id: uuid.UUID, body: RejectIn, session: Session
 ) -> ScriptDetail:
     """Reject a script. A rejection overrides every policy."""
     script = await authorization.reject_script(
-        session, name, script_id, actor=body.actor, reason=body.reason
+        session, name, script_id, actor=who.actor(body.actor), reason=body.reason
     )
     return await _detail(session, script)
 
 
 @router.post("/v1/sites/{name}/scripts/{script_id}/reset", responses=_ERRORS)
 async def reset_script(
-    name: str, script_id: uuid.UUID, body: RejectIn, session: Session
+    who: Admin, name: str, script_id: uuid.UUID, body: RejectIn, session: Session
 ) -> ScriptDetail:
     """Withdraw the decision about a script, so policies alone decide its status."""
     script = await authorization.reset_script(
-        session, name, script_id, actor=body.actor, reason=body.reason
+        session, name, script_id, actor=who.actor(body.actor), reason=body.reason
     )
     return await _detail(session, script)
 
 
 @router.get("/v1/sites/{name}/policies", responses=_ERRORS)
-async def list_policies(name: str, session: Session) -> PolicyList:
+async def list_policies(who: Reader, name: str, session: Session) -> PolicyList:
     policies = await authorization.list_policies(session, name)
     return PolicyList(site=name, policies=[PolicyOut.of(p) for p in policies])
 
 
 @router.post("/v1/sites/{name}/policies", status_code=201, responses=_ERRORS)
-async def create_policy(name: str, body: PolicyCreate, session: Session) -> PolicyChangeOut:
+async def create_policy(
+    who: Admin, name: str, body: PolicyCreate, session: Session
+) -> PolicyChangeOut:
     """Add a policy; the response lists the scripts whose status it changed."""
     policy, changes = await authorization.create_policy(
         session,
@@ -115,28 +118,38 @@ async def create_policy(name: str, body: PolicyCreate, session: Session) -> Poli
         change=body.change,
         ignore_query=body.ignore_query,
         justification=body.justification,
-        actor=body.actor,
+        actor=who.actor(body.actor),
     )
     return PolicyChangeOut(policy=PolicyOut.of(policy), scripts_changed=_changes(changes))
 
 
 @router.delete("/v1/sites/{name}/policies/{policy_id}", responses=_ERRORS)
 async def remove_policy(
+    who: Admin,
     name: str,
     policy_id: uuid.UUID,
     session: Session,
-    actor: Annotated[str, Query(min_length=1, max_length=128)],
     reason: Annotated[str, Query(min_length=1, max_length=2000)],
+    actor: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            max_length=128,
+            description="Who is making the change, when SENTINEL_AUTH_MODE is off. With "
+            "an API key the actor is the key's name.",
+        ),
+    ] = None,
 ) -> PolicyChangeOut:
     """Remove a policy; the response lists the scripts whose status it changed."""
     changes = await authorization.remove_policy(
-        session, name, policy_id, actor=actor, reason=reason
+        session, name, policy_id, actor=who.actor(actor), reason=reason
     )
     return PolicyChangeOut(policy=None, scripts_changed=_changes(changes))
 
 
 @router.get("/v1/sites/{name}/audit", responses=_ERRORS)
 async def list_audit(
+    who: Reader,
     name: str,
     session: Session,
     script_id: uuid.UUID | None = None,
@@ -149,7 +162,7 @@ async def list_audit(
 
 
 @router.get("/v1/sites/{name}/audit/verify", responses=_ERRORS)
-async def verify_audit(name: str, session: Session) -> ChainOut:
+async def verify_audit(who: Reader, name: str, session: Session) -> ChainOut:
     """Recompute the trail's hash chain and report the first break, if any."""
     site = await get_site(session, name)
     report = await audit.verify_chain(session, site.id)

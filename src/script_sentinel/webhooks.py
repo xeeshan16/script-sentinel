@@ -47,6 +47,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import httpx
+from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -64,6 +65,7 @@ from script_sentinel.db.models import (
     WebhookFormat,
     utcnow,
 )
+from script_sentinel.metrics import WEBHOOK_ATTEMPTS
 from script_sentinel.sites import (
     ConflictError,
     NotFoundError,
@@ -71,6 +73,7 @@ from script_sentinel.sites import (
     get_site,
     validate_site_name,
 )
+from script_sentinel.telemetry import tracer
 
 SECRET_PREFIX = "whsec_"
 # Event kinds a webhook can subscribe to (webhook.test goes to the webhook being tested).
@@ -684,19 +687,34 @@ class Dispatcher:
                 delivery.status = DeliveryStatus.DELIVERED
                 delivery.delivered_at = now
                 stats.delivered += 1
+                WEBHOOK_ATTEMPTS.labels("delivered").inc()
             elif not result.retryable or delivery.attempts >= self.policy.max_attempts:
                 delivery.status = DeliveryStatus.FAILED
                 stats.failed += 1
+                WEBHOOK_ATTEMPTS.labels("failed").inc()
             else:
                 delivery.next_attempt_at = now + self.policy.delay(
                     delivery.attempts, result.retry_after, self._rng
                 )
                 stats.retrying += 1
+                WEBHOOK_ATTEMPTS.labels("retrying").inc()
 
     async def _deliver(self, item: _Claimed, stats: DispatchStats) -> None:
         timestamp = int(self._wall())
         headers = signed_headers(item.secret, str(item.delivery_id), timestamp, item.body)
-        result = await self.sender.send(item.url, item.body, headers)
+        # The URL stays out of the span: for Slack and similar it is itself a credential.
+        with tracer.start_as_current_span(
+            "webhook.deliver",
+            attributes={
+                "sentinel.delivery_id": str(item.delivery_id),
+                "attempt": item.attempts + 1,
+            },
+        ) as span:
+            result = await self.sender.send(item.url, item.body, headers)
+            if result.status_code is not None:
+                span.set_attribute("http.response.status_code", result.status_code)
+            if not result.ok:
+                span.set_status(Status(StatusCode.ERROR))
         if not result.ok:
             stats.errors.append(f"{item.delivery_id}: {result.error or result.status_code}")
         await self._record(item, result, stats)
@@ -706,13 +724,16 @@ class Dispatcher:
         stats = DispatchStats()
         claimed = await self._claim(limit)
         stats.claimed = len(claimed)
+        if not claimed:
+            return stats
         semaphore = asyncio.Semaphore(self.policy.concurrency)
 
         async def one(item: _Claimed) -> None:
             async with semaphore:
                 await self._deliver(item, stats)
 
-        await asyncio.gather(*(one(item) for item in claimed))
+        with tracer.start_as_current_span("webhook.dispatch", attributes={"claimed": len(claimed)}):
+            await asyncio.gather(*(one(item) for item in claimed))
         return stats
 
     async def drain(self, *, limit: int = 100, rounds: int = 100) -> DispatchStats:

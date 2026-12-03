@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -281,8 +282,14 @@ async def test_run_loops_until_stopped_and_survives_a_bad_tick(engine: AsyncEngi
         if len(ticks) == 2:
             stop.set()
 
+    def ticked(outcome: str) -> float:
+        value = REGISTRY.get_sample_value("sentinel_worker_ticks_total", {"outcome": outcome})
+        return value or 0.0
+
+    ok, errors = ticked("ok"), ticked("error")
     assert await worker.run(stop=stop, poll_seconds=0.01, on_tick=on_tick) == 2
     assert calls == 3
+    assert (ticked("ok") - ok, ticked("error") - errors) == (2, 1)
     # Without a callback it still ticks.
     stop2 = asyncio.Event()
     asyncio.get_running_loop().call_later(0.05, stop2.set)

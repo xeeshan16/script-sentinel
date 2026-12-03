@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from script_sentinel import sites
+from script_sentinel.api.auth import Admin, Reader
 from script_sentinel.api.schemas import (
     ErrorOut,
     PageCreate,
@@ -65,7 +66,9 @@ async def _site_out(session: AsyncSession, site: Site) -> SiteOut:
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
-async def create_site(body: SiteCreate, session: Session, settings: AppSettings) -> SiteOut:
+async def create_site(
+    who: Admin, body: SiteCreate, session: Session, settings: AppSettings
+) -> SiteOut:
     site = await sites.create_site(
         session,
         name=body.name,
@@ -78,7 +81,7 @@ async def create_site(body: SiteCreate, session: Session, settings: AppSettings)
 
 
 @router.get("")
-async def list_sites(session: Session) -> SiteList:
+async def list_sites(who: Reader, session: Session) -> SiteList:
     return SiteList(
         sites=[
             SiteOut(
@@ -99,12 +102,12 @@ async def list_sites(session: Session) -> SiteList:
 
 
 @router.get("/{name}", responses=_ERRORS)
-async def get_site(name: str, session: Session) -> SiteOut:
+async def get_site(who: Reader, name: str, session: Session) -> SiteOut:
     return await _site_out(session, await sites.get_site(session, name))
 
 
 @router.patch("/{name}", responses=_ERRORS)
-async def update_site(name: str, body: SiteUpdate, session: Session) -> SiteOut:
+async def update_site(who: Admin, name: str, body: SiteUpdate, session: Session) -> SiteOut:
     site = await sites.update_site(
         session,
         name,
@@ -117,13 +120,13 @@ async def update_site(name: str, body: SiteUpdate, session: Session) -> SiteOut:
 
 
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT, responses=_ERRORS)
-async def delete_site(name: str, session: Session) -> Response:
+async def delete_site(who: Admin, name: str, session: Session) -> Response:
     await sites.delete_site(session, name)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/{name}/pages", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
-async def add_page(name: str, body: PageCreate, session: Session) -> PageOut:
+async def add_page(who: Admin, name: str, body: PageCreate, session: Session) -> PageOut:
     page = await sites.add_page(
         session, name, url=body.url, label=body.label, payment_page=body.payment_page
     )
@@ -131,12 +134,12 @@ async def add_page(name: str, body: PageCreate, session: Session) -> PageOut:
 
 
 @router.delete("/{name}/pages", status_code=status.HTTP_204_NO_CONTENT, responses=_ERRORS)
-async def remove_page(name: str, url: str, session: Session) -> Response:
+async def remove_page(who: Admin, name: str, url: str, session: Session) -> Response:
     await sites.remove_page(session, name, url)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{name}/pages", responses=_ERRORS)
-async def list_pages(name: str, session: Session) -> PageList:
+async def list_pages(who: Reader, name: str, session: Session) -> PageList:
     pages = await sites.list_pages(session, name)
     return PageList(site=name, pages=[PageOut.model_validate(p) for p in pages])

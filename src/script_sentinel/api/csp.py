@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 
 from script_sentinel import csp_builder, sites, violations
+from script_sentinel.api.auth import Reader
 from script_sentinel.api.schemas import (
     CspChecklistOut,
     CspComparisonOut,
@@ -38,6 +39,7 @@ from script_sentinel.csp_reports import (
 )
 from script_sentinel.db.models import CspDisposition, Site, utcnow
 from script_sentinel.ingest import IngestUnavailableError, ReportSink
+from script_sentinel.metrics import count_csp
 from script_sentinel.origins import InvalidUrlError, parse_origin
 from script_sentinel.ratelimit import RateLimiter, retry_after
 
@@ -174,6 +176,7 @@ async def collect(
                 headers={**cors, "Retry-After": retry_after(exc.retry_after)},
             ) from exc
         result = violations.queued(site, parsed, mode=sink.mode.value)
+    count_csp(result.accepted, result.dropped.items())
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
         content=CspIngestOut.model_validate(result.to_dict()).model_dump(mode="json"),
@@ -183,6 +186,7 @@ async def collect(
 
 @router.get("/v1/sites/{name}/csp/violations", responses=_ERRORS)
 async def list_violations(
+    who: Reader,
     name: str,
     session: Session,
     directive: Annotated[str | None, Query(max_length=64)] = None,
@@ -212,7 +216,9 @@ async def list_violations(
 
 
 @router.get("/v1/sites/{name}/csp/violations/{violation_id}", responses=_ERRORS)
-async def get_violation(name: str, violation_id: uuid.UUID, session: Session) -> CspViolationDetail:
+async def get_violation(
+    who: Reader, name: str, violation_id: uuid.UUID, session: Session
+) -> CspViolationDetail:
     """One violation group, with the policy that was violated."""
     group = await violations.get_violation(session, name, violation_id)
     return CspViolationDetail(
@@ -222,6 +228,7 @@ async def get_violation(name: str, violation_id: uuid.UUID, session: Session) ->
 
 @router.get("/v1/sites/{name}/csp/rollups", responses=_ERRORS)
 async def get_rollups(
+    who: Reader,
     name: str,
     session: Session,
     by: violations.RollupDimension = violations.RollupDimension.BOTH,
@@ -245,7 +252,7 @@ async def get_rollups(
 
 
 @router.get("/v1/csp/ingest", tags=["csp"])
-async def ingest_status(request: Request) -> dict[str, object]:
+async def ingest_status(who: Reader, request: Request) -> dict[str, object]:
     """How this process hands reports to the database: the mode, and for buffered and
     kafka modes what is waiting, what was written or published, and the last error."""
     sink: ReportSink | None = request.app.state.csp_sink
@@ -295,7 +302,7 @@ BuilderOptions = Annotated[csp_builder.Options, Depends(_options)]
 
 @router.get("/v1/sites/{name}/csp/suggestion", responses=_ERRORS)
 async def get_suggestion(
-    name: str, session: Session, settings: AppSettings, options: BuilderOptions
+    who: Reader, name: str, session: Session, settings: AppSettings, options: BuilderOptions
 ) -> CspSuggestionOut:
     """A policy built from the approved inventory of each page's latest scan, plus CSP
     reports from the last ``hours`` for the directives the inventory doesn't cover. Every
@@ -306,6 +313,7 @@ async def get_suggestion(
 
 @router.get("/v1/sites/{name}/csp/compare", responses=_ERRORS)
 async def get_comparison(
+    who: Reader,
     name: str,
     session: Session,
     settings: AppSettings,
@@ -328,7 +336,7 @@ async def get_comparison(
 
 @router.get("/v1/sites/{name}/csp/checklist", responses=_ERRORS)
 async def get_checklist(
-    name: str, session: Session, settings: AppSettings, options: BuilderOptions
+    who: Reader, name: str, session: Session, settings: AppSettings, options: BuilderOptions
 ) -> CspChecklistOut:
     """The rollout checklist: what has to be true before switching from report-only to
     enforcement, in order, each step pass, warn, fail or todo."""

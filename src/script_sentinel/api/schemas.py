@@ -295,9 +295,12 @@ class ScriptList(BaseModel):
 
 
 _ACTOR = Field(
+    default=None,
     min_length=1,
     max_length=128,
-    description="Who is making the change. Recorded in the audit trail.",
+    description="Who is making the change, recorded in the audit trail. With an API key "
+    "the actor is the key's name, and this may only repeat it; with SENTINEL_AUTH_MODE=off "
+    "it is required.",
     examples=["alice@example.com"],
 )
 
@@ -305,7 +308,7 @@ _ACTOR = Field(
 class ApproveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    actor: str = _ACTOR
+    actor: str | None = _ACTOR
     justification: str = Field(
         min_length=1,
         max_length=2000,
@@ -322,7 +325,7 @@ class ApproveIn(BaseModel):
 class RejectIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    actor: str = _ACTOR
+    actor: str | None = _ACTOR
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -349,7 +352,7 @@ class PolicyCreate(BaseModel):
         examples=[["v"]],
     )
     justification: str = Field(min_length=1, max_length=2000)
-    actor: str = _ACTOR
+    actor: str | None = _ACTOR
 
 
 class PolicyOut(BaseModel):
@@ -498,7 +501,7 @@ class FindingList(BaseModel):
 class FindingStatusIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    actor: str = _ACTOR
+    actor: str | None = _ACTOR
     note: str | None = Field(
         default=None,
         max_length=2000,

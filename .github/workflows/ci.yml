@@ -113,16 +113,20 @@ jobs:
           .venv/bin/sentinel sites list --json | jq -e '.[0].payment_pages == 1'
           # Run the installed entry point directly and stop it on exit, so no server
           # outlives the step while holding uv's cache lock.
+          # The API wants a key; the CLI issues one straight into the database.
+          auth="authorization: Bearer $(.venv/bin/sentinel keys create smoke-api --role admin --token-only)"
           .venv/bin/sentinel serve --port 8080 &
           server=$!
           trap 'kill "$server"' EXIT
           for _ in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
           curl -sf localhost:8080/readyz | jq -e '.database == "ok"'
-          curl -sf localhost:8080/v1/sites/shop | jq -e '.page_count == 1'
-          curl -sf -X POST localhost:8080/v1/sites -H 'content-type: application/json' \
+          # Without a key, /v1 answers 401; with it, the same request goes through.
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/v1/sites/shop)" = 401
+          curl -H "$auth" -sf localhost:8080/v1/sites/shop | jq -e '.page_count == 1'
+          curl -H "$auth" -sf -X POST localhost:8080/v1/sites -H 'content-type: application/json' \
             -d '{"name": "blog", "allowed_origins": ["https://Blog.Example.com:443/"]}' \
             | jq -e '.allowed_origins == ["https://blog.example.com"] and .scan_interval_hours == 168'
-          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/v1/sites/blog/pages \
+          status=$(curl -H "$auth" -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/v1/sites/blog/pages \
             -H 'content-type: application/json' -d '{"url": "https://evil.test/"}')
           test "$status" = 422
           # CSP reports in both formats: grouped across query strings, noise dropped by reason.
@@ -135,7 +139,7 @@ jobs:
             --data-binary @examples/csp-reports/reporting-api.json \
             | jq -e '.received == 6 and .accepted == 3 and .groups_new == 2
                      and .dropped == {"not_csp": 1, "foreign_document": 1, "extension": 1}'
-          curl -sf 'localhost:8080/v1/sites/shop/csp/violations?order=count' \
+          curl -H "$auth" -sf 'localhost:8080/v1/sites/shop/csp/violations?order=count' \
             | jq -e '.total_groups == 3 and .total_reports == 4 and .violations[0].count == 2
                      and .violations[0].blocked == "https://collect.skim.test/beacon"
                      and (tostring | contains("4111") | not)'
@@ -174,6 +178,8 @@ jobs:
             return 1
           }
           # Buffered: answered at once, written by the background flusher in batches.
+          # The API wants a key; the CLI issues one straight into the database.
+          auth="authorization: Bearer $(.venv/bin/sentinel keys create smoke-ingest --role admin --token-only)"
           SENTINEL_CSP_INGEST_MODE=buffered .venv/bin/sentinel serve --port 8081 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
@@ -182,14 +188,14 @@ jobs:
             --requests 500 --batch 20 --concurrency 16 | tee /dev/stderr \
             | jq -e '.status == {"202": 500}'
           for _ in $(seq 1 20); do
-            curl -sf localhost:8081/v1/csp/ingest | jq -e '.written == 10000' >/dev/null && break
+            curl -H "$auth" -sf localhost:8081/v1/csp/ingest | jq -e '.written == 10000' >/dev/null && break
             sleep 0.5
           done
-          curl -sf localhost:8081/v1/csp/ingest \
+          curl -H "$auth" -sf localhost:8081/v1/csp/ingest \
             | jq -e '.mode == "buffered" and .pending == 0 and .written == 10000
                      and .failed_flushes == 0 and .refused == 0'
-          curl -sf localhost:8081/v1/sites/shop/csp/violations | jq -e '.total_reports == 10000'
-          curl -sf 'localhost:8081/v1/sites/shop/csp/rollups?by=blocked&limit=100' \
+          curl -H "$auth" -sf localhost:8081/v1/sites/shop/csp/violations | jq -e '.total_reports == 10000'
+          curl -H "$auth" -sf 'localhost:8081/v1/sites/shop/csp/rollups?by=blocked&limit=100' \
             | jq -e '.total == 10000 and (.rows | length) == 50 and all(.rows[]; .new)'
           .venv/bin/sentinel csp rollups shop --by directive
           kill "$server"
@@ -206,11 +212,11 @@ jobs:
             -H 'content-type: application/reports+json' \
             --data-binary @examples/csp-reports/reporting-api.json \
             | jq -e '.mode == "kafka" and .accepted == 3 and .groups_new == null'
-          curl -sf localhost:8082/v1/csp/ingest | jq -e '.published == 3 and .failures == 0'
+          curl -H "$auth" -sf localhost:8082/v1/csp/ingest | jq -e '.published == 3 and .failures == 0'
           .venv/bin/sentinel csp consume --idle-exit 20 --json | tee /dev/stderr \
             | jq -e '.messages == 1 and .written == 3 and .duplicates == 0'
           .venv/bin/sentinel csp consume --idle-exit 10 --json | jq -e '.messages == 0'
-          curl -sf localhost:8082/v1/sites/shop/csp/violations | jq -e '.total_reports == 10003'
+          curl -H "$auth" -sf localhost:8082/v1/sites/shop/csp/violations | jq -e '.total_reports == 10003'
 
       - name: Smoke test a scan against the fixture site
         env:
@@ -545,11 +551,14 @@ jobs:
           set -e
           .venv/bin/sentinel evidence render "$ev/gaps.json" | grep -q '^| \*\*FAIL\*\* | 11.6.1 | Detected changes were responded to |'
           # The same over HTTP.
+          # The API wants a key; the CLI issues one straight into the database.
+          auth="authorization: Bearer $(.venv/bin/sentinel keys create smoke-evidence --role admin --token-only)"
           .venv/bin/sentinel serve --port 8080 &
           api=$!
           for _ in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
-          curl -sf 'localhost:8080/v1/sites/demo/evidence?days=7' | jq -e '.result.fail == 2'
-          curl -sf -D - -o /dev/null 'localhost:8080/v1/sites/demo/evidence?format=markdown' \
+          curl -H "$auth" -sf 'localhost:8080/v1/sites/demo/evidence?days=7' | jq -e '.result.fail == 2'
+          curl -H "$auth" -sf -D - -o /dev/null 'localhost:8080/v1/sites/demo/evidence?format=markdown' \
             | grep -qi '^content-type: text/markdown'
-          curl -sf -X POST "localhost:8080/v1/findings/$finding/explain" \
+          curl -H "$auth" -sf -X POST "localhost:8080/v1/findings/$finding/explain" \
             | jq -e '.cached == true and .explainer == "builtin"'
+
