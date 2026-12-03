@@ -1213,3 +1213,109 @@ JSON and Markdown, plus an optional LLM diff explainer with a deterministic fake
 trail's actor comes from the key), Prometheus metrics, OTel traces, Docker Compose (API,
 worker, Postgres, optional Kafka), and an end-to-end test in CI where the fixture vendor
 script is compromised mid-run and an alert has to fire.
+
+## Day 13 — 2026-12-03: observability, auth and deploy
+
+**Done**
+
+- `auth.py` and `api/auth.py`: API keys for the REST API.
+  - A token is `sst_<prefix>_<secret>`: a 12-hex-character public prefix that finds the
+    row and a 256-bit secret. Only the SHA-256 of the whole token is stored (migration
+    0011, `api_keys`) and compared with `hmac.compare_digest`; an unknown prefix is
+    compared against a dummy so it costs the same as a wrong secret. Keys can expire
+    (`--expires-in-days`) and be revoked; `last_used_at` is written at most once a minute.
+  - Roles, each including the ones below: `reader` (every `GET` except webhook reads,
+    since a Slack webhook URL is a credential), `operator` (scans, schedule pause, resume
+    and run-now, finding triage, explanations, webhook tests, delivery retries) and
+    `admin` (sites, pages, decisions, policies, webhooks). Every route declares its role
+    with a `Reader`, `Operator` or `Admin` parameter; the CSP collector, `/healthz`,
+    `/readyz` and `/metrics` stay open. `401` with `WWW-Authenticate: Bearer` (plus
+    `error="invalid_token"` for a bad key), `403` for a key without the role.
+  - The audit trail's actor comes from the key: with a key, `actor` may be left out or
+    repeat the key's name, and naming anyone else is a `422`. With
+    `SENTINEL_AUTH_MODE=off` (local trials only; `serve` warns) the request still names it.
+  - Keys are managed only from the CLI (`sentinel keys create | list | revoke`,
+    `--token-only` for scripts), which talks to the database directly: no API key can mint
+    another. The OpenAPI document declares the bearer scheme, so `/docs` has "Authorize".
+- `metrics.py` and `api/middleware.py`: Prometheus metrics. HTTP requests by method,
+  route template and status, and their latency; auth failures by reason; scans by trigger
+  and status, and their duration; findings by kind and severity; CSP reports accepted or
+  dropped by reason; webhook attempts by outcome; worker ticks; buffered and Kafka sink
+  gauges read at scrape time; build info. No label names a site, a URL or a key. The API
+  serves `/metrics` (`SENTINEL_METRICS_ENABLED`), the worker `--metrics-port`
+  (`SENTINEL_WORKER_METRICS_PORT`, bound to `127.0.0.1` unless `--metrics-host`).
+- `telemetry.py`: OpenTelemetry tracing, off unless `SENTINEL_OTEL_EXPORTER` is `otlp` or
+  `console` (the `otel` extra holds the SDK and the OTLP exporter; the code only depends on
+  the API). FastAPI 0.142+ has its own server spans, which continue an incoming
+  `traceparent` and are named after the route template, so the app configures those
+  (probes and the scrape left out) rather than adding a second set; FastAPI's floor is now
+  0.142. Spans of our own: `scan` with `scan.fetch_pages`, `page.fetch`, `page.render`,
+  `scan.fetch_scripts` and `scan.record`; `webhook.dispatch` and `webhook.deliver` (never
+  the URL); `finding.explain`. Trace context is never sent to scanned sites or webhooks.
+  Sampling is parent-based with `SENTINEL_OTEL_SAMPLE_RATIO`.
+- Deploy: a non-root `Dockerfile` (uv, locked, `kafka` and `otel` extras; Chromium left
+  out to keep it small) and `compose.yaml`: PostgreSQL with a health check, a one-shot
+  `migrate`, the API with a readiness check, the worker with its metrics port, and
+  profiles `kafka` (broker and `csp consume`) and `tracing` (Jaeger). Every published port
+  is bound to `127.0.0.1`. `compose.e2e.yaml` adds the fixture shop and a webhook
+  receiver; `examples/serve.py` got `--advertise` so the shop's pages point at a host name
+  other containers can reach.
+- `scripts/e2e.sh`, run by a new `e2e` CI job: builds and starts the stack, issues three
+  keys inside the API container, checks `401` and `403`, registers the shop, its page and
+  a webhook with the admin key, waits for the worker's baseline scan, approves the
+  analytics tag (actor `e2e-admin`, and a spoofed actor gets `422`), appends a beacon to
+  the tag on disk, asks for a scan with the operator key, and waits for a verified
+  `findings.raised` alert naming the tag. Then it checks the API's and the worker's
+  metrics and that Jaeger has the worker's `scan` and `webhook.deliver` traces and the
+  API's approval request.
+- CI's existing smoke steps now issue a key with the CLI and send it, and check a `401`
+  without one.
+- Found while building and testing it:
+  - The route walk caught `GET .../versions/{id}/content` without a role on the first run.
+  - FastAPI 0.165 already traces requests, so the first version (a middleware with its own
+    server spans) produced two server spans per request, the second one a fresh root; the
+    middleware now only counts.
+  - Running the worker against a local OTLP sink showed a `worker.tick` span every poll,
+    burying the scans; ticks no longer get a span, each scan is its own trace, and an idle
+    delivery poll leaves none.
+  - The e2e script's first metric check assumed label order; it now matches labels in any
+    order.
+
+**Tests**
+
+- New: `test_auth.py` (tokens and their hash, names, expiry, listing, revocation,
+  `authenticate` for malformed, unknown, wrong-secret, revoked and expired tokens, the
+  once-a-minute `last_used_at`, role ranks), `test_api_auth.py` (auth on by default; every
+  `/v1` route but the collector declares the expected role, checked against the OpenAPI
+  document; `401`/`403` and their failure counters; the actor rule with a key and with auth
+  off; the open endpoints; `last_used_at`), `test_observability.py` (route-template labels
+  and no site names; metrics off; scan, finding and CSP counters; the buffered gauges while
+  the app runs; the server span continuing a `traceparent`; a `500` marked as an error; a
+  scan's span tree; tracing off by default; providers with service name and sampler; the
+  exporters), `test_cli_keys.py` (create, list, revoke, errors, the worker's metrics port
+  and its tracer provider), plus metric and span checks in `test_webhooks.py` and
+  `test_worker.py` and `--advertise` in `test_examples.py`. The rest of the suite runs
+  with auth off (a conftest fixture) since it tests what is behind the check.
+- Locally the new and touched test files pass against SQLite and PostgreSQL 16, the full
+  suite passes against SQLite with Chromium, and ruff, ruff format and strict mypy are
+  clean.
+- Docker Hub is blocked in this sandbox, so the image and the Compose stack were not built
+  here: the `e2e` job is their first real run. Before pushing, the same script ran against
+  local processes (API, worker, fixture shop, receiver on PostgreSQL), and the API's and
+  worker's traces were checked against a local OTLP sink, so everything but the containers
+  themselves was exercised.
+
+**Known limitations (deliberate for now)**
+
+- Keys are bearer tokens: anyone holding one can use it until it expires or is revoked.
+  There is no rate limit on failed attempts yet (they are counted), and no per-site
+  scoping: a key sees every site.
+- Metrics live in each process; several API processes behind a load balancer need each
+  scraped (the usual Prometheus setup), and the CSP rate limit is still per process.
+- A scan triggered with `run-now` and the worker's scan are separate traces; carrying the
+  request's trace context through the database to the worker would link them.
+- The image has no Chromium, so rendering needs a host install or an image built on top.
+
+**Next (day 14):** finish. README polish with real output, Mermaid diagrams (including
+auth and observability), a clean-clone check, threat model and limitations, and a "What
+I'd do next" list; mark the project completed.

@@ -12,7 +12,7 @@ code runs on your checkout page with your users' trust. script-sentinel keeps an
 every script your pages load, pins what each one should look like, and tells you when one
 changes and whether the change looks like a skimmer.
 
-> **Status: in active development (day 12 of 14).** Scans fetch your pages, inventory every
+> **Status: in active development (day 13 of 14).** Scans fetch your pages, inventory every
 > script they load, download and hash every script body, keep a version history per script,
 > check `integrity` attributes the way a browser does, and snapshot each page's security
 > headers. Every script is approved (with a written justification), rejected or pending,
@@ -45,7 +45,12 @@ changes and whether the change looks like a skimmer.
 > evidence verify` rechecks later against the file and the database. Findings can be
 > explained in plain language by a deterministic built-in explainer or, optionally, by an
 > LLM behind an OpenAI-compatible endpoint (a local model works); it is advisory and never
-> changes a severity. See [docs/PLAN.md](docs/PLAN.md) for the roadmap and [docs/PROGRESS.md](docs/PROGRESS.md) for the daily log.
+> changes a severity. The REST API takes API keys with reader, operator and admin roles, and
+the audit trail records the key's name as the actor, so a client can't write someone else's
+name into it. Prometheus metrics, OpenTelemetry traces, a Docker image and a Compose stack
+(API, worker, PostgreSQL, optional Kafka and Jaeger) come with it, and CI runs an
+end-to-end test against that stack in which the vendor is compromised mid-run and a signed
+alert has to arrive. See [docs/PLAN.md](docs/PLAN.md) for the roadmap and [docs/PROGRESS.md](docs/PROGRESS.md) for the daily log.
 
 ## Why
 
@@ -82,6 +87,9 @@ changes and whether the change looks like a skimmer.
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since | ✅ day 12 |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
+| API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 |
+| Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
+| Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
 
 ## Architecture
 
@@ -488,6 +496,27 @@ Design notes:
   pruned after `SENTINEL_CSP_ROLLUP_RETENTION_DAYS` (by the buffered flusher, or
   `sentinel csp prune`). A window query compares each key with the window before it, so
   "this host is new today" is one indexed query.
+- **Keys that can't be read back or forged into the trail.** A key is
+  `sst_<prefix>_<secret>`: the 12-hex-character prefix finds the row, the 256-bit secret
+  is never stored, only the SHA-256 of the whole token, compared with `hmac.compare_digest`
+  (an unknown prefix is compared against a dummy, so it takes as long as a wrong secret).
+  A slow password hash would only add latency to a random token. Keys are checked in their
+  own short transaction, `last_used_at` is written at most once a minute, and keys are
+  managed only from the CLI: whoever can reach the database already controls the service,
+  so no API key can mint another. With a key, the actor recorded for a decision, a policy
+  change or a finding's handling is the key's name; a request may repeat it, and naming
+  anyone else is a `422`. `SENTINEL_AUTH_MODE=off` exists for local trials and the server
+  warns when it starts that way.
+- **Metrics that can't explode or leak.** Requests are labelled by route template
+  (`/v1/sites/{name}`), unknown methods become `OTHER`, unmatched paths `unmatched`. Scan,
+  finding, report and delivery counters are incremented where the work happens, so the
+  CLI, the API and the worker count the same way, and the buffered and Kafka sinks are
+  read at scrape time. The worker serves its own registry on a port, since it has no HTTP
+  server.
+- **Traces that follow the work, not the poll loop.** An idle worker poll leaves no span;
+  each scan is its own trace (scan → fetch pages → fetch scripts → record), and so is each
+  batch of webhook deliveries. Span attributes name sites, routes and outcomes, never page
+  bodies, tokens, or webhook URLs (a Slack webhook URL is itself a credential).
 - **Portable schema.** Enums are `VARCHAR` + `CHECK`, JSON is `JSONB` on PostgreSQL, and
   timestamps are timezone-aware UTC on both PostgreSQL and SQLite. A test asserts the ORM
   models and the hand-written migrations match. SQLite migrations run with foreign keys
@@ -496,6 +525,24 @@ Design notes:
   that reference it.
 
 ## Quick start
+
+### With Docker Compose
+
+```bash
+git clone https://github.com/xeeshan16/script-sentinel.git
+cd script-sentinel
+docker compose up -d --build     # PostgreSQL, migrations, the API on :8080, the worker
+docker compose exec api sentinel keys create admin --role admin
+curl -H "Authorization: Bearer sst_..." localhost:8080/v1/sites
+```
+
+`SENTINEL_CSP_INGEST_MODE=kafka docker compose --profile kafka up -d` adds a broker and the
+report consumer; `SENTINEL_OTEL_EXPORTER=otlp docker compose --profile tracing up -d` adds
+Jaeger on `localhost:16686` and sends it the API's and the worker's traces. The worker's
+metrics are on `localhost:9464/metrics`. [`scripts/e2e.sh`](scripts/e2e.sh) is the
+end-to-end test CI runs against this stack (it needs Docker, curl and jq).
+
+### From source
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/). PostgreSQL 16 for real use;
 SQLite works for trying it out.
@@ -1044,7 +1091,7 @@ $ curl -s -X POST localhost:8080/v1/reports/csp/shop -H 'content-type: applicati
   "groups_updated": null,
   "dropped": {}
 }
-$ curl -s localhost:8080/v1/csp/ingest
+$ curl -s -H "authorization: Bearer $KEY" localhost:8080/v1/csp/ingest
 {
   "mode": "buffered",
   "pending": 1,
@@ -1059,7 +1106,7 @@ $ curl -s localhost:8080/v1/csp/ingest
   "last_flush_at": null,
   "last_error": null
 }
-$ sleep 6; curl -s localhost:8080/v1/csp/ingest | jq -c '{pending, flushes, written}'
+$ sleep 6; curl -s -H "authorization: Bearer $KEY" localhost:8080/v1/csp/ingest | jq -c '{pending, flushes, written}'
 {"pending":0,"flushes":1,"written":1}
 ```
 
@@ -1520,55 +1567,98 @@ run for this README.
 
 ### The API
 
-Or run the API (interactive docs at `http://127.0.0.1:8080/docs`):
+The API wants a key on every `/v1` request but the CSP collector. Keys are issued from the
+CLI, straight into the database, and the token is shown once:
+
+```console
+$ uv run sentinel keys create alice@example.com --role admin
+created admin key 'alice@example.com'
+token: sst_5582be1c4ecc_zsxw…
+Store it now; it is not shown again. Send it as 'Authorization: Bearer <token>'.
+$ uv run sentinel keys create dashboard --role reader --expires-in-days 90 --token-only
+sst_40d554d2e7aa_z4w1…
+```
+
+Then run the API (interactive docs, with an "Authorize" button, at
+`http://127.0.0.1:8080/docs`):
 
 ```console
 $ uv run sentinel serve --port 8080
-$ curl -s -X POST localhost:8080/v1/sites -H 'content-type: application/json' \
+$ curl -s localhost:8080/v1/sites
+{"detail":"this endpoint needs an API key: 'Authorization: Bearer <key>'"}
+$ curl -s -X POST localhost:8080/v1/sites -H "authorization: Bearer $DASHBOARD" \
+    -H 'content-type: application/json' \
     -d '{"name":"blog","allowed_origins":["https://Blog.Example.com:443/"],"scan_interval_hours":24}'
+{"detail":"the API key 'dashboard' has the reader role; this needs admin"}
+$ curl -s -X POST localhost:8080/v1/sites -H "authorization: Bearer $ALICE" \
+    -H 'content-type: application/json' \
+    -d '{"name":"blog","allowed_origins":["https://Blog.Example.com:443/"],"scan_interval_hours":24}' \
+    | jq '{name, allowed_origins, scan_interval_hours}'
 {
-    "id": "98244174-12d9-4262-a0f9-2611ff60a33f",
-    "name": "blog",
-    "allowed_origins": [
-        "https://blog.example.com"
-    ],
-    "scan_interval_hours": 24,
-    "page_count": 0,
-    "payment_page_count": 0,
-    "created_at": "2026-11-21T09:59:34.947249Z",
-    "updated_at": "2026-11-21T09:59:34.947257Z"
+  "name": "blog",
+  "allowed_origins": [
+    "https://blog.example.com"
+  ],
+  "scan_interval_hours": 24
 }
-$ curl -s -X POST localhost:8080/v1/sites/blog/pages -H 'content-type: application/json' \
-    -d '{"url":"https://evil.test/"}'
-{"detail":"https://evil.test/ is not on an allowed origin of site 'blog' (https://blog.example.com)"}
 ```
 
-Decisions and the audit trail work the same way over HTTP:
+Decisions are recorded under the key's name, and a request can't name someone else:
 
 ```console
 $ curl -s -X POST localhost:8080/v1/sites/demo/scripts/$TAG_ID/approve \
-    -H 'content-type: application/json' \
-    -d '{"actor":"alice@example.com","justification":"Analytics vendor ships weekly; covered by contract","scope":"any_version"}' \
-    | jq '{status, status_reason, decision, approval_scope, decided_by}'
+    -H "authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d '{"justification":"Analytics vendor ships weekly; covered by contract","scope":"any_version"}' \
+    | jq '{status, status_reason, decided_by}'
 {
   "status": "approved",
   "status_reason": "approved by alice@example.com for any version",
-  "decision": "approved",
-  "approval_scope": "any_version",
   "decided_by": "alice@example.com"
 }
-$ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
+$ curl -s -X POST localhost:8080/v1/sites/demo/scripts/$TAG_ID/reject \
+    -H "authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d '{"actor":"bob","reason":"x"}'
+{"detail":"the actor is the API key's name ('alice@example.com'); leave actor out or send the same name"}
+$ curl -s -H "authorization: Bearer $DASHBOARD" 'localhost:8080/v1/sites/demo/audit?limit=1' \
+    | jq '.events[0] | {seq, action, actor, from_status, to_status}'
 {
-  "site": "demo",
-  "ok": true,
-  "events": 19,
-  "head_hash": "d82e678d0e4e6c8b0898276c1b003d158e3a7742d47d23adc16c7cafb23a9b5a",
-  "first_bad_seq": null,
-  "problem": null
+  "seq": 4,
+  "action": "script.approved",
+  "actor": "alice@example.com",
+  "from_status": "pending",
+  "to_status": "approved"
 }
 ```
 
-(Output above is from real runs against PostgreSQL 16; the JSON was pretty-printed.)
+Keys can be listed (never their tokens) and revoked:
+
+```console
+$ uv run sentinel keys revoke dashboard
+revoked key 'dashboard' at 2026-12-03T10:31:42.717268+00:00
+$ uv run sentinel keys list
+alice@example.com        admin     active   sst_5582be1c4ecc…  last used 2026-12-03T10:31:35.804773+00:00
+dashboard                reader    REVOKED  sst_40d554d2e7aa…  last used 2026-12-03T10:31:35.787516+00:00
+$ curl -s -H "authorization: Bearer $DASHBOARD" localhost:8080/v1/sites
+{"detail":"the API key was revoked"}
+```
+
+And `/metrics` saw all of it, by route template:
+
+```console
+$ curl -s localhost:8080/metrics | grep -E '^sentinel_(http_requests_total|auth_failures_total)'
+sentinel_http_requests_total{method="GET",route="/v1/sites",status="401"} 1.0
+sentinel_http_requests_total{method="POST",route="/v1/sites",status="403"} 1.0
+sentinel_http_requests_total{method="POST",route="/v1/sites",status="201"} 1.0
+sentinel_http_requests_total{method="GET",route="/v1/sites/{name}/scripts",status="200"} 1.0
+sentinel_http_requests_total{method="POST",route="/v1/sites/{name}/scripts/{script_id}/approve",status="200"} 1.0
+sentinel_http_requests_total{method="POST",route="/v1/sites/{name}/scripts/{script_id}/reject",status="422"} 1.0
+sentinel_http_requests_total{method="GET",route="/v1/sites/{name}/audit",status="200"} 1.0
+sentinel_auth_failures_total{reason="missing"} 1.0
+sentinel_auth_failures_total{reason="forbidden"} 1.0
+```
+
+(Output above is from a real run against SQLite and the fixture shop, with the tokens cut
+short; the JSON was piped through `jq`.)
 
 ## API
 
@@ -1576,6 +1666,7 @@ $ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness (database ping); `503` when the database is unreachable |
+| `GET` | `/metrics` | Prometheus metrics (unless `SENTINEL_METRICS_ENABLED=false`) |
 | `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`, `respect_robots`, `render_pages`) |
 | `GET` | `/v1/sites` | List sites with page counts |
 | `GET` | `/v1/sites/{name}` | One site |
@@ -1629,10 +1720,13 @@ $ curl -s localhost:8080/v1/sites/demo/audit/verify | jq .
 
 `PATCH /v1/sites/{name}` also accepts `respect_robots` and `render_pages`. In scan results
 each page carries `render` (status, error, time, scripts added) when its site renders, and
-each script `discovery` (`static`, `injected` or `imported`), `loaded_by` and `detached`. The `actor` on authorization and
-finding requests is recorded as given: the API has no authentication yet (day 13 adds it),
-so run it on a trusted network until then. A scan through the API runs inside the request;
-scheduled scans run in `sentinel worker`.
+each script `discovery` (`static`, `injected` or `imported`), `loaded_by` and `detached`.
+Every `/v1` endpoint except the CSP collector needs `Authorization: Bearer <key>`: `GET`s
+need a `reader` (webhook reads need an `admin`), scans, schedule changes, finding triage,
+explanations, webhook tests and delivery retries need an `operator`, and everything else an
+`admin`. A missing or bad key is `401`, a key without the role `403`. The `actor` field on
+authorization and finding requests may be left out: the key's name is recorded. A scan
+through the API runs inside the request; scheduled scans run in `sentinel worker`.
 
 ## Configuration
 
@@ -1641,6 +1735,12 @@ scheduled scans run in `sentinel worker`.
 | `SENTINEL_DATABASE_URL` | `postgresql+asyncpg://sentinel:sentinel@localhost:5432/sentinel` | SQLAlchemy async URL (`postgresql+asyncpg://…` or `sqlite+aiosqlite:///…`) |
 | `SENTINEL_DEFAULT_SCAN_INTERVAL_HOURS` | `168` | Interval for sites that don't set one (1–168) |
 | `SENTINEL_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error` |
+| `SENTINEL_AUTH_MODE` | `api_key` | `api_key`: `/v1` needs a bearer key (`sentinel keys create`) and the key's name is the audit actor. `off`: no authentication, requests name their actor (local trials only) |
+| `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
+| `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
+| `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
+| `SENTINEL_OTEL_SERVICE_NAME` | `script-sentinel` | `service.name` on traces; the worker appends `-worker` |
+| `SENTINEL_OTEL_SAMPLE_RATIO` | `1.0` | Share of new traces recorded; requests arriving with a sampled `traceparent` are always recorded |
 | `SENTINEL_USER_AGENT` | `script-sentinel/<version> (+https://github.com/xeeshan16/script-sentinel)` | User-Agent for fetches; the part before the first `/` is the robots.txt product token |
 | `SENTINEL_FETCH_TIMEOUT_SECONDS` | `10` | Deadline for one page, including redirects and robots.txt |
 | `SENTINEL_MAX_PAGE_BYTES` | `2097152` | Larger pages are reported as `too_large` instead of parsed |
@@ -1797,6 +1897,10 @@ src/script_sentinel/
                     verification against the database, the Markdown report
   explain.py        plain-language explanations: the facts, the built-in explainer, the
                     OpenAI-compatible LLM client, storage
+  auth.py           API keys: issuing, revoking, checking, roles
+  api/auth.py       the per-route role dependencies and the actor rule
+  metrics.py        Prometheus metrics (bounded labels) and the ingest gauges
+  telemetry.py      OpenTelemetry setup and the tracer the code uses
 examples/
   serve.py          serves the fixture shop and its CDN on two local origins
   fixture-site/     synthetic shop for the quick start and CI
@@ -1804,6 +1908,10 @@ examples/
   csp-reports/      synthetic report-uri and Reporting API payloads
   csp_load.py       load generator for the report collector
   webhook_receiver.py  a receiver that verifies signatures (demo and CI)
+scripts/e2e.sh      end-to-end test against the Compose stack (CI's e2e job)
+Dockerfile          the API, worker and CLI image (non-root)
+compose.yaml        PostgreSQL, migrations, API, worker; kafka and tracing profiles
+compose.e2e.yaml    the e2e extras: the fixture shop and a webhook receiver
 tests/              pytest suite (SQLite always, PostgreSQL when configured)
   fixtures/heuristics/  synthetic skimmer and benign corpus with expected verdicts
 docs/               PLAN.md and PROGRESS.md
