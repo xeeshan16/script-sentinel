@@ -2,6 +2,7 @@
 
     python examples/serve.py                      # shop on :8000, CDN on :8001
     python examples/serve.py --port 9000 --cdn-port 9001
+    python examples/serve.py --host 0.0.0.0 --advertise shop   # in a container named shop
 
 The shop (``fixture-site/``) and the CDN (``fixture-cdn/``) are different origins, the way a
 real shop and a vendor's CDN are. ``{{CDN}}`` in the shop's HTML is replaced with the CDN's
@@ -94,18 +95,25 @@ def _serve(server: ThreadingHTTPServer) -> threading.Thread:
 
 
 @contextmanager
-def start(host: str = "127.0.0.1", port: int = 0, cdn_port: int = 0) -> Iterator[Demo]:
-    """Run the CDN and the shop in background threads (port 0 picks a free port)."""
+def start(
+    host: str = "127.0.0.1", port: int = 0, cdn_port: int = 0, advertise: str | None = None
+) -> Iterator[Demo]:
+    """Run the CDN and the shop in background threads (port 0 picks a free port).
+
+    ``advertise`` is the host name others reach the servers by, when it isn't the bind
+    address (a container listening on 0.0.0.0 that others call ``shop``, say).
+    """
+    public = advertise or host
     cdn = ThreadingHTTPServer((host, cdn_port), functools.partial(_CdnHandler, directory=CDN_DIR))
     cdn.daemon_threads = True
-    cdn_origin = f"http://{host}:{cdn.server_address[1]}"
+    cdn_origin = f"http://{public}:{cdn.server_address[1]}"
     handler = type("Handler", (_SiteHandler,), {"cdn_origin": cdn_origin})
     site = ThreadingHTTPServer((host, port), functools.partial(handler, directory=SITE_DIR))
     site.daemon_threads = True
     _serve(cdn)
     _serve(site)
     try:
-        yield Demo(site_origin=f"http://{host}:{site.server_address[1]}", cdn_origin=cdn_origin)
+        yield Demo(site_origin=f"http://{public}:{site.server_address[1]}", cdn_origin=cdn_origin)
     finally:
         for server in (site, cdn):
             server.shutdown()
@@ -117,9 +125,12 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--cdn-port", type=int, default=8001)
+    parser.add_argument(
+        "--advertise", help="Host name others reach the servers by (default: --host)."
+    )
     args = parser.parse_args()
-    with start(args.host, args.port, args.cdn_port) as demo:
-        print(f"shop on {demo.site_origin}, CDN on {demo.cdn_origin} (Ctrl-C to stop)")
+    with start(args.host, args.port, args.cdn_port, args.advertise) as demo:
+        print(f"shop on {demo.site_origin}, CDN on {demo.cdn_origin} (Ctrl-C to stop)", flush=True)
         with suppress(KeyboardInterrupt):
             threading.Event().wait()
 

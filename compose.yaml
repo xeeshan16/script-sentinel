@@ -1,0 +1,128 @@
+# script-sentinel with PostgreSQL: the API on :8080, the worker's metrics on :9464.
+#
+#   docker compose up -d --build
+#   docker compose exec api sentinel keys create admin --role admin
+#
+# Optional profiles:
+#   kafka    a broker and the CSP report consumer;
+#            run with SENTINEL_CSP_INGEST_MODE=kafka docker compose --profile kafka up -d
+#   tracing  Jaeger, with the API and worker sending traces to it;
+#            run with SENTINEL_OTEL_EXPORTER=otlp docker compose --profile tracing up -d
+#            and open http://localhost:16686
+#
+# Every published port is bound to 127.0.0.1. Change the database password before using
+# this anywhere but your own machine.
+
+name: script-sentinel
+
+x-sentinel: &sentinel
+  build: .
+  image: script-sentinel:local
+  restart: unless-stopped
+  environment: &sentinel-env
+    SENTINEL_DATABASE_URL: postgresql+asyncpg://sentinel:${POSTGRES_PASSWORD:-sentinel}@postgres:5432/sentinel
+    SENTINEL_AUTH_MODE: ${SENTINEL_AUTH_MODE:-api_key}
+    SENTINEL_PUBLIC_URL: ${SENTINEL_PUBLIC_URL:-http://localhost:8080}
+    SENTINEL_CSP_INGEST_MODE: ${SENTINEL_CSP_INGEST_MODE:-direct}
+    SENTINEL_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    SENTINEL_OTEL_EXPORTER: ${SENTINEL_OTEL_EXPORTER:-off}
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
+    SENTINEL_LOG_LEVEL: ${SENTINEL_LOG_LEVEL:-info}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sentinel
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel}
+      POSTGRES_DB: sentinel
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinel -d sentinel"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  migrate:
+    <<: *sentinel
+    restart: "no"
+    command: ["db", "upgrade"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *sentinel
+    command: ["serve", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    <<: *sentinel
+    command: ["worker", "--metrics-host", "0.0.0.0", "--metrics-port", "9464"]
+    environment:
+      <<: *sentinel-env
+      SENTINEL_WORKER_POLL_SECONDS: ${SENTINEL_WORKER_POLL_SECONDS:-30}
+    ports:
+      - "127.0.0.1:9464:9464"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  kafka:
+    image: apache/kafka:3.9.0
+    profiles: ["kafka"]
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  csp-consumer:
+    <<: *sentinel
+    profiles: ["kafka"]
+    command: ["csp", "consume"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["tracing"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16686:16686"
+
+volumes:
+  pgdata:

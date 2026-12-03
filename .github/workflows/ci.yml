@@ -562,3 +562,15 @@ jobs:
           curl -H "$auth" -sf -X POST "localhost:8080/v1/findings/$finding/explain" \
             | jq -e '.cached == true and .explainer == "builtin"'
 
+  e2e:
+    name: end to end (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Compose files
+        run: docker compose -f compose.yaml -f compose.e2e.yaml --profile tracing --profile kafka --profile receiver config -q
+
+      - name: Compromise the vendor mid-run; the worker must alert
+        run: scripts/e2e.sh

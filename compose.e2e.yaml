@@ -1,0 +1,42 @@
+# The end-to-end test's extras (see .github/workflows/ci.yml): the synthetic fixture shop
+# and its CDN, and a receiver that checks webhook signatures. Both run the examples from
+# the checkout, so the test can "compromise" a CDN file on disk mid-run.
+#
+#   docker compose -f compose.yaml -f compose.e2e.yaml --profile tracing up -d --build
+
+services:
+  worker:
+    environment:
+      SENTINEL_WORKER_POLL_SECONDS: "1"
+      SENTINEL_WEBHOOK_RETRY_BASE_SECONDS: "1"
+
+  shop:
+    build: .
+    image: script-sentinel:local
+    entrypoint: ["python", "/examples/serve.py"]
+    command: ["--host", "0.0.0.0", "--advertise", "shop", "--port", "8000", "--cdn-port", "8001"]
+    volumes:
+      - ./examples:/examples:ro
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/analytics/v2/tag.js', timeout=3)"
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  receiver:
+    build: .
+    image: script-sentinel:local
+    entrypoint: ["python", "/examples/webhook_receiver.py"]
+    command: ["--host", "0.0.0.0", "--port", "9100", "--out", "/out/alerts.jsonl"]
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    volumes:
+      - ./examples:/examples:ro
+      - ${E2E_OUT:-./e2e-out}:/out
+    profiles: ["receiver"]

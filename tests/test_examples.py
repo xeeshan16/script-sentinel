@@ -52,6 +52,19 @@ def test_fixture_servers(demo: serve.Demo) -> None:  # type: ignore[name-defined
     assert tag.headers["content-type"] == "text/javascript"
 
 
+def test_fixture_servers_can_advertise_another_host() -> None:
+    # In a container that listens on every interface but is reached as "shop".
+    with serve.start(advertise="shop.test") as running:
+        port = running.site_origin.rsplit(":", 1)[1]
+        cdn_port = running.cdn_origin.rsplit(":", 1)[1]
+        assert (running.site_origin, running.cdn_origin) == (
+            f"http://shop.test:{port}",
+            f"http://shop.test:{cdn_port}",
+        )
+        home = httpx.get(f"http://127.0.0.1:{port}/")
+        assert f'src="http://shop.test:{cdn_port}/analytics/v2/tag.js"' in home.text
+
+
 def test_checkout_pins_the_payments_library_with_its_real_hash() -> None:
     body = (EXAMPLES / "fixture-cdn" / "payments" / "v3" / "elements.js").read_bytes()
     checkout = (EXAMPLES / "fixture-site" / "checkout.html").read_text()

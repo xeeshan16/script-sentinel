@@ -13,6 +13,7 @@ coverage.xml
 htmlcov/
 
 # Local configuration
+e2e-out/
 .env
 *.local.yaml
 
