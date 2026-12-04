@@ -265,13 +265,18 @@ def build_worker(
     fetches, ``sender`` for webhooks and ``renderer`` the configured renderer (tests).
     :meth:`Worker.aclose` closes the renderer and an HttpSender the caller didn't pass in."""
     limits = settings.fetch_limits()
+    guard = settings.address_guard()
     sessionmaker = make_sessionmaker(engine)
     owned = sender is None
     dispatcher = Dispatcher(
         sessionmaker,
         sender
         if sender is not None
-        else HttpSender(timeout_seconds=settings.webhook_timeout_seconds, clock=clock),
+        else HttpSender(
+            timeout_seconds=settings.webhook_timeout_seconds,
+            address_guard=guard,
+            clock=clock,
+        ),
         policy=settings.delivery_policy(),
         clock=clock,
         rng=rng,
@@ -279,7 +284,7 @@ def build_worker(
     worker = Worker(
         sessionmaker,
         locks=schedule.locks_for(engine),
-        fetcher_factory=lambda: PageFetcher(limits, transport=transport),
+        fetcher_factory=lambda: PageFetcher(limits, transport=transport, address_guard=guard),
         dispatcher=dispatcher,
         retry=settings.retry_policy(),
         scan_concurrency=settings.worker_scan_concurrency,

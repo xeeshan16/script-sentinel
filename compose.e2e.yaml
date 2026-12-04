@@ -5,10 +5,17 @@
 #   docker compose -f compose.yaml -f compose.e2e.yaml --profile tracing up -d --build
 
 services:
+  # The fixture CDN and the receiver are other containers, on Docker's private networks:
+  # the address guard stays on and these networks are its exceptions.
+  api:
+    environment:
+      SENTINEL_PRIVATE_ADDRESS_ALLOWLIST: 172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+
   worker:
     environment:
       SENTINEL_WORKER_POLL_SECONDS: "1"
       SENTINEL_WEBHOOK_RETRY_BASE_SECONDS: "1"
+      SENTINEL_PRIVATE_ADDRESS_ALLOWLIST: 172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
 
   shop:
     build: .

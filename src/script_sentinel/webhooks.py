@@ -66,6 +66,7 @@ from script_sentinel.db.models import (
     utcnow,
 )
 from script_sentinel.metrics import WEBHOOK_ATTEMPTS
+from script_sentinel.netguard import AddressGuard
 from script_sentinel.sites import (
     ConflictError,
     NotFoundError,
@@ -503,15 +504,22 @@ def parse_retry_after(value: str | None, now: datetime) -> float | None:
 
 
 class HttpSender:
-    """Posts with httpx: a total timeout, no redirects, and the response body ignored."""
+    """Posts with httpx: a total timeout, no redirects, and the response body ignored.
+
+    With an ``address_guard`` (and no ``transport``), a webhook whose host resolves to a
+    private, loopback or link-local address is refused, and the delivery records why.
+    """
 
     def __init__(
         self,
         *,
         timeout_seconds: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        address_guard: AddressGuard | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
+        if transport is None and address_guard is not None:
+            transport = address_guard.transport()
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
             follow_redirects=False,

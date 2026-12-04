@@ -18,6 +18,10 @@ URL, so the fetcher does too (up to ``max_redirects``), but it never treats the 
 page. robots.txt doesn't apply: loading a subresource a page asks for isn't crawling. Bodies
 are capped at ``max_script_bytes``, measured after content decoding, which is also what
 Subresource Integrity hashes.
+
+With an :class:`~script_sentinel.netguard.AddressGuard`, a script hop that leaves the
+site's own origins can't connect to a private, loopback or link-local address: a page (or
+a redirect) can't turn the scanner into a way to reach the network it runs in.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import codecs
 import hashlib
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
@@ -36,6 +40,7 @@ import httpx
 from script_sentinel.db.models import ScriptFetchOutcome
 from script_sentinel.db.models import SnapshotOutcome as Outcome
 from script_sentinel.headers import capture_security_headers
+from script_sentinel.netguard import AddressGuard
 from script_sentinel.origins import is_allowed, origin_of
 from script_sentinel.robots import MAX_ROBOTS_BYTES, RobotsPolicy
 
@@ -146,7 +151,9 @@ class PageFetcher:
     """Fetches pages and robots.txt files for one scan.
 
     The robots.txt cache lives as long as the fetcher, so create one per scan. Pass a
-    ``transport`` to run against an in-process app or a mock in tests.
+    ``transport`` to run against an in-process app or a mock in tests. ``address_guard``
+    applies to script downloads off the site's own origins (a ``transport`` replaces the
+    network, guard included).
     """
 
     def __init__(
@@ -154,11 +161,22 @@ class PageFetcher:
         limits: FetchLimits | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        address_guard: AddressGuard | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.limits = limits or FetchLimits()
         self._clock = clock
-        self._client = httpx.AsyncClient(
+        self._client = self._make_client(transport)
+        self._guarded = (
+            self._make_client(address_guard.transport())
+            if address_guard is not None and transport is None
+            else None
+        )
+        self._robots: dict[str, RobotsPolicy] = {}
+        self._robots_locks: dict[str, asyncio.Lock] = {}
+
+    def _make_client(self, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
             transport=transport,
             follow_redirects=False,
             timeout=httpx.Timeout(self.limits.timeout_seconds),
@@ -168,8 +186,6 @@ class PageFetcher:
             },
             trust_env=False,
         )
-        self._robots: dict[str, RobotsPolicy] = {}
-        self._robots_locks: dict[str, asyncio.Lock] = {}
 
     async def __aenter__(self) -> PageFetcher:
         return self
@@ -179,6 +195,8 @@ class PageFetcher:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        if self._guarded is not None:
+            await self._guarded.aclose()
 
     # robots.txt
 
@@ -294,14 +312,25 @@ class PageFetcher:
 
     # Scripts
 
-    async def fetch_script(self, url: str) -> ScriptFetchResult:
-        """Download one external script. Never raises; failures are in the result."""
+    async def fetch_script(
+        self, url: str, *, trusted_origins: Sequence[str] = ()
+    ) -> ScriptFetchResult:
+        """Download one external script. Never raises; failures are in the result.
+
+        ``trusted_origins`` (the site's own allowed origins) are exempt from the address
+        guard, like the pages on them; every other hop, redirects included, goes through it.
+        """
         started = self._clock()
-        result = await self._fetch_script(url)
+        result = await self._fetch_script(url, list(trusted_origins))
         result.elapsed_ms = max(0, round((self._clock() - started) * 1000))
         return result
 
-    async def _fetch_script(self, url: str) -> ScriptFetchResult:
+    def _script_client(self, url: str, trusted_origins: list[str]) -> httpx.AsyncClient:
+        if self._guarded is None or (trusted_origins and is_allowed(url, trusted_origins)):
+            return self._client
+        return self._guarded
+
+    async def _fetch_script(self, url: str, trusted_origins: list[str]) -> ScriptFetchResult:
         result = ScriptFetchResult(url=url, outcome=ScriptFetchOutcome.FETCH_ERROR)
         current = url
         headers = {"accept": "*/*"}
@@ -312,7 +341,8 @@ class PageFetcher:
                         result.outcome = ScriptFetchOutcome.BAD_REDIRECT
                         result.error = f"redirected to a non-http(s) URL: {current[:200]}"
                         return result
-                    async with self._client.stream("GET", current, headers=headers) as response:
+                    client = self._script_client(current, trusted_origins)
+                    async with client.stream("GET", current, headers=headers) as response:
                         result.status_code = response.status_code
                         result.final_url = current
                         location = response.headers.get("location")

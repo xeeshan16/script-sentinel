@@ -28,6 +28,10 @@ x-sentinel: &sentinel
     SENTINEL_OTEL_EXPORTER: ${SENTINEL_OTEL_EXPORTER:-off}
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:4318}
     SENTINEL_LOG_LEVEL: ${SENTINEL_LOG_LEVEL:-info}
+    # Scripts off a site's own origins and webhooks may not reach private addresses
+    # (metadata services, other containers); list exceptions as CIDRs.
+    SENTINEL_BLOCK_PRIVATE_ADDRESSES: ${SENTINEL_BLOCK_PRIVATE_ADDRESSES:-true}
+    SENTINEL_PRIVATE_ADDRESS_ALLOWLIST: ${SENTINEL_PRIVATE_ADDRESS_ALLOWLIST:-}
 
 services:
   postgres:

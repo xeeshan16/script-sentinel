@@ -233,9 +233,13 @@ async def fetch_scripts(
     fetcher: PageFetcher,
     *,
     concurrency: int = 4,
+    trusted_origins: Sequence[str] = (),
     clock: Callable[[], datetime] = utcnow,
 ) -> dict[str, FetchedScript]:
-    """Fetch and hash every external script the pages reference, once per URL."""
+    """Fetch and hash every external script the pages reference, once per URL.
+
+    ``trusted_origins`` are the site's own origins, which the fetcher's address guard
+    leaves alone."""
     urls = sorted(
         {
             parsed.src
@@ -250,7 +254,7 @@ async def fetch_scripts(
     async def one(url: str) -> tuple[str, FetchedScript]:
         async with semaphore:
             fetched_at = clock()
-            fetched = await fetcher.fetch_script(url)
+            fetched = await fetcher.fetch_script(url, trusted_origins=trusted_origins)
         digest = None
         if fetched.outcome is ScriptFetchOutcome.OK and fetched.body is not None:
             digest = await asyncio.to_thread(digest_body, fetched.body, fetched.content_type)
@@ -569,7 +573,13 @@ async def scan_site(
                 site, pages, fetcher, renderer=renderer, concurrency=concurrency, clock=clock
             )
         with tracer.start_as_current_span("scan.fetch_scripts") as fetching:
-            scripts = await fetch_scripts(results, fetcher, concurrency=concurrency, clock=clock)
+            scripts = await fetch_scripts(
+                results,
+                fetcher,
+                concurrency=concurrency,
+                trusted_origins=list(site.allowed_origins),
+                clock=clock,
+            )
             fetching.set_attribute("scripts", len(scripts))
         with tracer.start_as_current_span("scan.record"):
             scan = await record_scan(

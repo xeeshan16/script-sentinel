@@ -805,7 +805,9 @@ def scan_run(
         before = {s.locator for s in known}
         renderer = settings.make_renderer()
         try:
-            async with PageFetcher(settings.fetch_limits()) as fetcher:
+            async with PageFetcher(
+                settings.fetch_limits(), address_guard=settings.address_guard()
+            ) as fetcher:
                 scan = await scanner.scan_site(
                     session,
                     site,

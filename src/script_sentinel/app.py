@@ -119,7 +119,10 @@ def create_app(
     app.state.settings = settings
     app.add_middleware(MetricsMiddleware)
     # A fresh fetcher per scan, so each scan reads robots.txt again.
-    app.state.fetcher_factory = lambda: PageFetcher(limits, transport=transport)
+    guard = settings.address_guard()
+    app.state.fetcher_factory = lambda: PageFetcher(
+        limits, transport=transport, address_guard=guard
+    )
     # One renderer (one browser, launched on first use) shared by the app's scans.
     app.state.renderer = renderer
     # One explainer (one HTTP client, for an LLM) shared by the app's requests.

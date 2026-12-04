@@ -12,6 +12,7 @@ from script_sentinel import __version__
 if TYPE_CHECKING:
     from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
+    from script_sentinel.netguard import AddressGuard
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
     from script_sentinel.violations import IngestLimits
@@ -221,6 +222,20 @@ class Settings(BaseSettings):
     webhook_retry_max_seconds: float = Field(
         default=3600.0, gt=0, le=7 * 86_400, description="Longest wait between deliveries."
     )
+    block_private_addresses: bool = Field(
+        default=False,
+        description="Refuse to download scripts from, or deliver webhooks to, hosts that "
+        "resolve to private, loopback, link-local or other non-public addresses (cloud "
+        "metadata services, internal hosts). Pages and scripts on a site's own allowed "
+        "origins are exempt. Off by default so the local demo works; turn it on in "
+        "production.",
+    )
+    private_address_allowlist: str = Field(
+        default="",
+        max_length=4096,
+        description="Comma-separated networks (CIDRs or addresses) that stay reachable "
+        "with block_private_addresses on, e.g. an internal webhook receiver's.",
+    )
     renderer: Literal["off", "playwright"] = Field(
         default="off",
         description="How sites with render_pages load pages in a browser. off: they keep "
@@ -299,6 +314,9 @@ class Settings(BaseSettings):
             raise ValueError("csp_ingest_mode=kafka needs kafka_bootstrap_servers")
         if self.explainer == "llm" and not (self.llm_base_url and self.llm_model):
             raise ValueError("explainer=llm needs llm_base_url and llm_model")
+        from script_sentinel.netguard import parse_networks
+
+        parse_networks(self.private_address_allowlist.split(","))
         return self
 
     def ingest_limits(self) -> IngestLimits:
@@ -372,3 +390,11 @@ class Settings(BaseSettings):
             user_agent=self.user_agent,
             max_script_bytes=self.max_script_bytes,
         )
+
+    def address_guard(self) -> AddressGuard | None:
+        """The guard for outbound script and webhook connections, or None when it's off."""
+        if not self.block_private_addresses:
+            return None
+        from script_sentinel.netguard import AddressGuard, parse_networks
+
+        return AddressGuard(allowed=parse_networks(self.private_address_allowlist.split(",")))
