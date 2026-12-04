@@ -1380,6 +1380,10 @@ I'd do next" list; mark the project completed.
   local demo: on, the CDN's two scripts are refused with the reason shown; with
   `127.0.0.0/8` allowed, they are fetched.
 
+- CI: the first push of the day was cancelled on Python 3.12 by the check job's 15-minute
+  timeout, in the last smoke step, with every earlier step green. Day 13's run had already
+  taken 14m53s on 3.12, so the job had simply outgrown it; the timeout is now 25 minutes.
+
 **Known limitations**
 
 - The renderer's own subresource requests don't go through the guard, and webhook URLs are
