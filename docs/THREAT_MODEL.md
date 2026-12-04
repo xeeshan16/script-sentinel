@@ -1,0 +1,150 @@
+# Threat model
+
+What script-sentinel defends, against whom, how, and what it leaves to other controls. It
+is written for someone deciding whether to run it, and for a reviewer checking the design.
+
+script-sentinel is a **detective** control. It finds out that a script on your pages
+changed or looks malicious, and proves that you were watching. It does not stop a script
+from running: that is the job of a Content Security Policy and Subresource Integrity, which
+it helps you build and check.
+
+## Scope
+
+In scope: the API, the worker, the CLI, the CSP collector, the database they share, the
+optional Kafka path, the optional headless renderer and LLM explainer, and the Compose
+stack. Out of scope: the security of the monitored sites themselves, the host and network
+the service runs on, and the systems that receive its webhooks.
+
+## Assets
+
+| Asset | Why it matters |
+| --- | --- |
+| Inventory, decisions and the audit trail | They are the evidence for PCI DSS 6.4.3 and 11.6.1. Someone who can change them silently can hide a skimmer or fake compliance. |
+| The alert path (findings, outbox, webhooks) | An attacker who can stop alerts buys time on the payment page. |
+| Secrets | API keys, webhook signing secrets, the database password, an optional LLM API key. |
+| The network the service runs in | The scanner makes requests chosen partly by page content: a way in to metadata services and internal hosts, if unchecked. |
+| Personal data in CSP reports | Report URLs can carry order numbers, e-mail addresses and session tokens. |
+| Availability | Of the collector (public by necessity), the database and the worker. |
+
+## Adversaries
+
+1. **A compromised vendor or a skimmer author** (the main one). Controls the bodies of
+   third-party scripts, and can see the scanner's requests. Wants to run code on payment
+   pages without being noticed, and may attack the sentinel through the content it serves.
+2. **Anyone on the internet.** Can reach the CSP collector, which browsers call without
+   credentials, and can post forged or flooding reports.
+3. **Someone holding a leaked API key**, of any role.
+4. **An insider with database write access.** Can change rows directly.
+5. **Someone who controls page content or a redirect** (an XSS on the monitored site, a
+   compromised CMS), and tries to use the scanner to reach internal addresses.
+
+## Trust boundaries
+
+```mermaid
+flowchart LR
+    subgraph internet["Internet (untrusted)"]
+        browsers["Users' browsers"]
+        vendors["Vendor CDNs"]
+        sites["Monitored pages"]
+        receivers["Webhook receivers"]
+        llm["LLM endpoint (optional)"]
+    end
+    subgraph service["script-sentinel"]
+        collector["CSP collector<br/>(no auth)"]
+        api["REST API<br/>(bearer keys, roles)"]
+        worker["Worker + scanner<br/>(+ renderer)"]
+        db[("PostgreSQL")]
+        kafka[["Kafka (optional)"]]
+    end
+    operators["Operators<br/>(CLI on the host)"]
+    browsers -- reports --> collector
+    collector --> db
+    collector --> kafka --> db
+    api --> db
+    worker --> db
+    worker -- "GET pages (allowlist)" --> sites
+    worker -- "GET scripts (address guard)" --> vendors
+    worker -- "signed POST (address guard)" --> receivers
+    api -- "finding evidence only" --> llm
+    operators -- "keys, migrations" --> db
+```
+
+Every arrow from the internet into the service carries untrusted data: report bodies,
+page HTML, script bodies, webhook responses and model output.
+
+## Threats and mitigations
+
+### The vendor hides or evades
+
+| Threat | Mitigation | What's left |
+| --- | --- | --- |
+| A vendor changes a script between scans | Scans run on a schedule (at most 7 days apart, as often as hourly); every body outside the last-seen set is a finding; pinned approvals send the script back to `pending` | A change that is live and reverted between two scans is missed. CSP and SRI are the preventive controls; the collector shows what browsers blocked in between |
+| Cosmetic noise to hide a real change | Diffs and the normalized hash ignore comments and whitespace; the token diff is bounded but marks coarse results; new hosts and heuristics signals are computed on the whole body, not the diff | A large rewrite produces a large diff a person must read |
+| Obfuscation (`atob`, `fromCharCode`, string joins, packers, `_0x` names) | The heuristics partly evaluate literals before matching and flag packers and `eval` of decoded text | Static analysis can be evaded by anyone who reads the rules; data flow through functions and objects isn't followed. A verdict says where to look; it never approves |
+| Scripts injected at runtime | The optional renderer records every script element in an isolated world, plus module imports, with the initiator | Code that waits for user interaction or a long timer isn't triggered while the page settles |
+| Cloaking: serving the scanner a clean body | The renderer uses the browser's own User-Agent by default | Bodies are still downloaded by the HTTP fetcher for hashing, from one network location. Comparing the browser's response hashes with the fetcher's is on the [next steps](../README.md#what-id-do-next) list |
+| An already-compromised script at first sight | A page's first scan runs the heuristics and reports a skimmer instead of baselining it | A subtle skimmer below the heuristics' thresholds becomes the baseline; the human approval with a justification is the control |
+| Code outside what is monitored | Payment pages are flagged and the evidence export lists coverage | Pages not registered, iframes (including a PSP's own) and inline event handlers are not inventoried |
+
+### Content attacks on the sentinel
+
+| Threat | Mitigation | What's left |
+| --- | --- | --- |
+| Huge pages or scripts, slow servers, redirect loops | Size caps (checked while streaming), connect/read timeouts and an overall deadline, a redirect cap; oversized pages are reported, never half-parsed | — |
+| Pathological JavaScript for the tokenizer or diff | The tokenizer handles unterminated input; the diff has a work budget and falls back to coarse output; hashing runs off the event loop | A very large body still costs CPU up to `SENTINEL_MAX_SCRIPT_BYTES` |
+| Stored script bodies served back as active content | Version bodies are served as `text/plain` with `nosniff` and a sandboxing CSP | — |
+| Prompt injection against the LLM explainer | Only the finding's stored evidence is sent, marked as untrusted data; the answer must be one capped JSON object with control and bidi characters stripped; severities and verdicts never depend on it, and failures fall back to the built-in explainer | A skimmer can still change the advice text a person reads next to the rules' facts |
+| The renderer as an attack surface | Chromium runs headless with images, media and fonts not downloaded, navigations off the allowlist stopped, and the recorder in an isolated world page scripts can't see | Chromium itself is exposed to hostile pages; keep it updated, and run the renderer in its own container if you use it |
+
+### Reaching the inside of the network (SSRF)
+
+| Threat | Mitigation | What's left |
+| --- | --- | --- |
+| A page lists scripts at `169.254.169.254`, `localhost` or internal hosts | Pages are fetched only from the site's allowed origins, with every redirect hop checked. With `SENTINEL_BLOCK_PRIVATE_ADDRESSES` on (the Compose default), script downloads off the site's own origins refuse non-public addresses: private, loopback, link-local, carrier-grade NAT, multicast, reserved, and IPv4 inside IPv6 (mapped, NAT64, 6to4, Teredo) | Off by default outside Compose so the local demo works; turn it on in production |
+| DNS rebinding around the check | The guard resolves once, requires every address to pass, and connects to the address it checked; TLS verifies the certificate against the URL's host | — |
+| A redirect from a public script to an internal address | Every hop goes through the guard | — |
+| A webhook URL aimed at an internal service | Deliveries go through the same guard; webhooks can only be registered with an `admin` key or the CLI | URLs aren't checked when they are registered, only when delivered (the delivery records why it failed). With the guard on, deliveries ignore proxy environment variables |
+| The renderer's own requests | Navigations are kept on the allowlist | Subresource requests made by Chromium are not checked by the guard; run the renderer on a network without access to internal services |
+
+### Forged reports and flooding
+
+| Threat | Mitigation | What's left |
+| --- | --- | --- |
+| Flooding the collector | Body caps (declared and while streaming), no compressed bodies, a per-request batch cap, a per-site token bucket charged per report before anything is parsed further, a per-site group cap, bounded buffers with `503` and `Retry-After` | The rate limit is per API process; several replicas each allow their share |
+| Forged reports to hide or invent problems | Reports about documents off the site's origins are dropped; CORS preflights succeed only for the site's own origins; reports are grouped, so a flood shows up as counts | Anyone can post plausible reports about a site's own pages. Counts are signals, not evidence, and evidence exports don't depend on them |
+| Personal data in reports | Queries, fragments and credentials are stripped from every URL, `data:` and `blob:` keep only the scheme, samples are capped, referrers and user agents are never stored | The page path itself is kept |
+
+### Keys, roles and the audit trail
+
+| Threat | Mitigation | What's left |
+| --- | --- | --- |
+| Guessing or stealing keys from the database | 256-bit random secrets; only a SHA-256 of the token is stored, compared in constant time (an unknown prefix is compared against a dummy) | Keys are bearer tokens: a leaked key works until it expires or is revoked. Failed attempts are counted in metrics but not rate-limited |
+| A key used beyond its purpose | Three roles, checked per route; a test walks every route so a new one can't ship without a role; keys can only be created from the CLI, so no API key can mint another | No per-site scoping: a key sees every site |
+| Writing someone else's name into the audit trail | The actor is the key's name; naming anyone else is a `422` | With `SENTINEL_AUTH_MODE=off` requests name their actor; the server warns when it starts that way |
+| Editing history in the database | The audit trail is hash-chained per site, and `audit verify` finds the first edited, removed or reordered event; evidence exports carry the head hash, and `evidence verify --against-db` finds a trail that was rebuilt or cut short since | Someone who can rewrite the database and every stored export can still rewrite history; signing exports with a key the database administrators don't hold would close that |
+| Stopping alerts | Alerts are written in the scan's own transaction and delivered at least once with leases and fencing; failed scans alert after a streak, and schedules show 11.6.1 overdue sites | An attacker with database access can delete outbox rows. Watch the worker's metrics and `/v1/schedules` from outside |
+| Webhook forgery | Standard Webhooks HMAC-SHA256 signatures with a timestamp and a stable `webhook-id` for deduplication; secrets are shown once and can be rotated | Secrets are stored in plain text in the database (HMAC needs the key); encrypting them at rest is on the next steps list |
+
+### Leaking through observability
+
+Metric labels name routes, outcomes, kinds and severities, never a site, a URL or a key.
+Spans name sites and routes, never page bodies, tokens or webhook URLs (a Slack webhook URL
+is itself a credential), and trace context is never sent to scanned sites or webhooks.
+Evidence exports never include webhook URLs or secrets.
+
+## Running it safely
+
+- Turn on `SENTINEL_BLOCK_PRIVATE_ADDRESSES` (Compose does) and list only the networks you
+  need in `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`.
+- Keep `SENTINEL_AUTH_MODE=api_key`. Give each client its own key with the smallest role
+  and an expiry; revoke keys you no longer use.
+- Change the database password, keep PostgreSQL off the public network, and back up the
+  database and the evidence exports to different places.
+- Put the API behind TLS. Only the CSP collector needs to be reachable from the internet;
+  `/metrics` and the rest of `/v1` don't.
+- Store evidence exports (or at least their digests and audit heads) somewhere the database
+  administrators can't write.
+- If you render pages, run the worker on a network that can't reach internal services, and
+  keep the browser updated.
+- Treat findings as the start of an investigation. Pair the sentinel with an enforced CSP
+  and SRI on payment pages; the CSP builder and checklist are there to get you to one.

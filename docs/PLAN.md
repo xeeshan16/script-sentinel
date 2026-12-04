@@ -1,6 +1,8 @@
 # script-sentinel: 14-day plan
 
-One milestone per day, starting 2026-11-21. Progress is logged in [PROGRESS.md](PROGRESS.md).
+One milestone per day, starting 2026-11-21 and finished on 2026-12-04. Progress is logged in
+[PROGRESS.md](PROGRESS.md). Day 14 also shipped the address guard that day 3's log deferred
+to the threat model.
 
 | Day | Milestone | Status |
 | --- | --- | --- |
@@ -17,7 +19,7 @@ One milestone per day, starting 2026-11-21. Progress is logged in [PROGRESS.md](
 | 11 | **Dynamic scripts:** an optional Playwright renderer behind an interface catches scripts injected at runtime, with a fake renderer for tests. The scanner merges static and rendered inventories. | done |
 | 12 | **Evidence and explainer:** exports for 6.4.3/11.6.1 evidence (inventory with justifications, scan history, alerts, and the audit trail's verified head hash) in JSON and Markdown, plus an optional LLM diff explainer with a deterministic fake. | done |
 | 13 | **Observability, auth and deploy:** API keys for the REST API (the audit trail's actor comes from the key instead of the request body), Prometheus metrics, OTel traces, Docker Compose (API, worker, Postgres, optional Kafka), and an e2e test in CI where the fixture vendor script is compromised mid-run and an alert has to fire. | done |
-| 14 | **Finish:** README polish with real output, Mermaid diagrams, a clean-clone check, threat model and limitations, and a "What I'd do next" list. | |
+| 14 | **Finish:** README polish with real output, Mermaid diagrams, a clean-clone check, threat model and limitations, and a "What I'd do next" list. | done |
 
 ## Ground rules
 

@@ -1319,3 +1319,74 @@ script is compromised mid-run and an alert has to fire.
 **Next (day 14):** finish. README polish with real output, Mermaid diagrams (including
 auth and observability), a clean-clone check, threat model and limitations, and a "What
 I'd do next" list; mark the project completed.
+
+## Day 14 — 2026-12-04: finish
+
+**Done**
+
+- Clean-clone check: a fresh `git clone`, `uv sync`, `ruff check`, `ruff format --check`,
+  strict `mypy` and the full suite against PostgreSQL 16 (1,249 passed, 6 skipped: Kafka
+  and the browser tests, which need a broker and `SENTINEL_TEST_BROWSER`). Then the quick
+  start on SQLite, as written: register the demo shop, baseline, authorize, compromise the
+  analytics tag, get the `critical` finding (exit 5), explain it, verify the audit trail,
+  export evidence (`--fail-on-gaps` exits 7 on the demo's real gaps) and verify the export
+  against the database. Then `sentinel keys create` and `sentinel serve`: `401` without a
+  key, the sites list with a reader key, `403` for a reader asking for a scan. Nothing in
+  the README's commands needed fixing; the README's new "See it work" section is that run's
+  output.
+- `netguard.py`, the address guard promised on day 3: with `SENTINEL_BLOCK_PRIVATE_ADDRESSES`
+  on, script downloads off a site's own origins and webhook deliveries refuse private,
+  loopback, link-local, carrier-grade NAT, multicast, reserved and documentation addresses,
+  and IPv4 addresses inside IPv6 (mapped, NAT64, 6to4, Teredo).
+  - The check is a network backend under httpx, not a pre-check: it resolves the host once,
+    requires every address to pass (a name with one public and one private address is
+    refused), and connects to the checked address, so DNS rebinding can't swap the answer.
+    TLS still gets the URL's host for SNI and certificate checks; a test with a local TLS
+    server shows a matching name succeeds and a mismatched one fails verification while both
+    connect to the same address.
+  - Pages, and scripts on the site's own allowed origins, are exempt (the operator listed
+    them), but a redirect off them goes through the guard. Exceptions are CIDRs in
+    `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`, validated at startup.
+  - A refused script is a `fetch_error` with the reason in the scan output and the stored
+    fetch; a refused delivery records the reason and retries like any failure.
+  - Off by default so the local demo (a CDN on `127.0.0.1`) keeps working; `compose.yaml`
+    turns it on, and the e2e overlay lists Docker's private ranges as exceptions so the
+    end-to-end job runs with the guard on, through the allowlist.
+- README: a status line saying it is complete, a shorter summary, "See it work" (real
+  output), a "How it works" section with the three loops, the component flowchart, a
+  sequence diagram of a compromised vendor between scans through to the signed webhook, and
+  a diagram of what each key role may do; the ER diagram is folded away. Every Mermaid
+  diagram was rendered with `mmdc` to check it parses. New sections: "Threat model and
+  limitations" and "What I'd do next".
+- `docs/THREAT_MODEL.md`: assets, adversaries (a compromised vendor first), a
+  trust-boundary diagram, and threats with their mitigations and what is left, grouped as
+  evasion, content attacks on the sentinel, SSRF, forged reports and flooding, keys and the
+  audit trail, and observability leaks; plus a short list for running it safely.
+
+**Tests**
+
+- New: `test_netguard.py` (public and non-public addresses, including embedded IPv4 and
+  scoped IPv6; CIDR parsing; allowlist holes; resolution that checks every address, empty
+  answers, resolver errors and timeouts; the backend connecting to the checked address and
+  falling back to the next one; unix sockets refused; TLS name verification while
+  connecting by address; script downloads with the guard, the site's own origins and a
+  redirect off them; a scan that keeps first-party scripts and refuses the CDN's; a
+  refused webhook delivery; the settings). `trustme` joins the dev dependencies for the
+  TLS test.
+- Locally: the full suite against SQLite and PostgreSQL 16 (1,293 passed, 6 skipped), the
+  renderer tests against headless Chromium, and ruff, ruff format and strict mypy clean.
+- Docker Hub is still blocked here, so the Compose change (the guard on, the e2e
+  allowlist) is first exercised by CI's `e2e` job. The guard itself was run against the
+  local demo: on, the CDN's two scripts are refused with the reason shown; with
+  `127.0.0.0/8` allowed, they are fetched.
+
+**Known limitations**
+
+- The renderer's own subresource requests don't go through the guard, and webhook URLs are
+  checked when delivered, not when registered.
+- With the guard on, webhook deliveries ignore proxy environment variables (they connect
+  directly); behind an egress proxy, enforce the rule at the proxy instead.
+- The rest are in the README's "Threat model and limitations" and the threat model.
+
+**Project complete.** 14 of 14 milestones shipped. What's next is in the README's "What
+I'd do next".
