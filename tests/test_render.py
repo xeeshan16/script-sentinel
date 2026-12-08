@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import builtins
 import glob
+import gzip
 import os
 import socket
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+import httpcore
+import httpx
 import pytest
 
 from script_sentinel import render
 from script_sentinel.config import Settings
 from script_sentinel.db.models import RenderStatus, ScriptDiscovery, ScriptType
 from script_sentinel.inventory import PageInventory, parse_scripts
+from script_sentinel.netguard import AddressGuard, BlockedAddressError, parse_networks
 from script_sentinel.render import (
     FakeRenderer,
     PlaywrightRenderer,
@@ -162,6 +166,55 @@ def test_what_cant_be_inventoried_is_skipped_or_warned_about() -> None:
     ]
 
 
+def test_requests_the_guard_refused_become_a_warning() -> None:
+    inventory = parse_scripts("<p>no scripts</p>", PAGE)
+    result = _ok()
+    result.refused_requests = 7
+    result.refused = [f"http://10.0.0.{i}/x.js" for i in range(5)]
+    merge_rendered(inventory, result)
+    assert inventory.warnings == [
+        "the address guard refused 7 request(s) the rendered page made to non-public "
+        "addresses: http://10.0.0.0/x.js, http://10.0.0.1/x.js, http://10.0.0.2/x.js and 2 more"
+    ]
+    inventory = parse_scripts("", PAGE)
+    result.refused_requests, result.refused = 1, ["http://169.254.169.254/latest"]
+    merge_rendered(inventory, result)
+    assert inventory.warnings == [
+        "the address guard refused 1 request(s) the rendered page made to non-public "
+        "addresses: http://169.254.169.254/latest"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("url", "off_site"),
+    [
+        ("https://shop.test/js/app.js", False),
+        ("wss://shop.test/live", False),
+        ("ws://shop.test/live", True),  # the site is https only
+        ("https://cdn.test/x.js", True),
+        ("wss://cdn.test/live", True),
+        ("http://[::1", True),  # unparseable
+    ],
+)
+def test_what_counts_as_off_site(url: str, off_site: bool) -> None:
+    assert render._off_site(url, ["https://shop.test"]) is off_site
+
+
+def test_refusals_are_recognised_through_httpxs_wrapping() -> None:
+    def wrapped() -> httpx.ConnectError:
+        try:
+            try:
+                raise BlockedAddressError("refused to connect to x: 10.0.0.1")
+            except httpcore.ConnectError as exc:
+                raise httpx.ConnectError(str(exc)) from exc
+        except httpx.ConnectError as outer:
+            return outer
+        raise AssertionError  # pragma: no cover
+
+    assert render._blocked(wrapped())
+    assert not render._blocked(httpx.ConnectError("connection refused"))
+
+
 def test_merging_stops_at_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(render, "MAX_RENDERED_SCRIPTS", 2)
     inventory = parse_scripts("", PAGE)
@@ -260,6 +313,17 @@ def test_settings_build_the_renderer() -> None:
     ).make_renderer()
     assert isinstance(built, PlaywrightRenderer)
     assert built.limits == RenderLimits(5, 0.5, 3, "/opt/chrome", "UA/1")
+    assert built.address_guard is None
+    guarded = Settings(
+        renderer="playwright",
+        block_private_addresses=True,
+        private_address_allowlist="10.0.0.0/8",
+        max_script_bytes=4096,
+        max_redirects=2,
+    ).make_renderer()
+    assert isinstance(guarded, PlaywrightRenderer)
+    assert guarded.address_guard == AddressGuard(allowed=parse_networks(["10.0.0.0/8"]))
+    assert (guarded.limits.max_response_bytes, guarded.limits.max_redirects) == (4096, 2)
 
 
 async def test_a_missing_playwright_package_is_a_failed_render(
@@ -412,3 +476,208 @@ async def test_chromium_failures_are_results_and_the_browser_comes_back(
     result = await chromium.render(fixture_site.url("/ok"), [fixture_site.origin])
     assert result.status is RenderStatus.OK, result.error
     assert [s.body for s in result.scripts] == ["1"]
+
+
+# The renderer with the address guard on
+
+
+@pytest.fixture
+def guarded_page(fixture_site: FixtureSite, cdn: FixtureSite) -> str:
+    """A page that reaches the CDN every way a page can: a script (which loads another
+    through a redirect, gzipped), fetch(), an iframe, a worker's fetch() and a WebSocket."""
+    cdn.set(
+        "/s.js",
+        f'var t = document.createElement("script"); t.src = "{cdn.url("/r")}";'
+        "document.head.appendChild(t);",
+        content_type="text/javascript",
+    )
+    cdn.set("/r", b"", 302, location=cdn.url("/z.js"))
+    cdn.set(
+        "/z.js",
+        gzip.compress(
+            b'var u = document.createElement("script"); u.text = "window.z = 1";'
+            b"document.head.appendChild(u);"
+        ),
+        content_type="text/javascript",
+        content_encoding="gzip",
+    )
+    cdn.set("/api", "{}", content_type="application/json")
+    cdn.page("/frame", "<p>frame</p>")
+    fixture_site.set(
+        "/w.js", f'fetch("{cdn.url("/from-worker")}");', content_type="text/javascript"
+    )
+    fixture_site.page(
+        "/",
+        f"""<html><head><script src="{cdn.url("/s.js")}"></script>
+        <script>
+        fetch("{cdn.url("/api")}").catch(function () {{}});
+        new Worker("/w.js");
+        new WebSocket("ws://{cdn.origin.removeprefix("http://")}/ws");
+        </script></head><body><iframe src="{cdn.url("/frame")}"></iframe></body></html>""",
+    )
+    return fixture_site.url("/")
+
+
+def _guarded(guard: AddressGuard, **limits: Any) -> PlaywrightRenderer:
+    return PlaywrightRenderer(
+        RenderLimits(timeout_seconds=10, settle_seconds=1, browser_path=browser_path(), **limits),
+        address_guard=guard,
+    )
+
+
+@browser
+async def test_with_the_guard_the_browser_never_reaches_a_private_address(
+    guarded_page: str, fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    renderer = _guarded(AddressGuard())
+    try:
+        result = await renderer.render(guarded_page, [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert result.status is RenderStatus.OK, result.error
+    assert cdn.paths() == []  # nothing reached it, from the page, the iframe or the worker
+    assert sorted(result.refused) == sorted(
+        cdn.url(p) for p in ("/s.js", "/api", "/frame", "/from-worker")
+    )
+    assert (result.guarded_requests, result.refused_requests) == (4, 4)
+    assert result.websockets_closed == 1
+    # The site's own origin isn't guarded, like the pages on it.
+    assert "/w.js" in fixture_site.paths()
+    # The refused script is still in the inventory (the scanner's download refuses it too).
+    assert cdn.url("/s.js") in {s.src for s in result.scripts}
+    inventory = parse_scripts("", guarded_page)
+    merge_rendered(inventory, result)
+    assert inventory.warnings[0].startswith("the address guard refused 4 request(s)")
+
+
+@browser
+async def test_with_the_guard_off_site_requests_are_made_through_it(
+    guarded_page: str, fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    renderer = _guarded(AddressGuard(allowed=parse_networks(["127.0.0.0/8"])))
+    try:
+        result = await renderer.render(guarded_page, [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert result.status is RenderStatus.OK, result.error
+    assert sorted(cdn.paths()) == ["/api", "/frame", "/from-worker", "/r", "/s.js", "/z.js"]
+    assert (result.guarded_requests, result.refused_requests) == (6, 0)
+    assert result.websockets_closed == 1  # WebSockets can't go through the guard
+    # The redirect was followed and the gzipped body decoded: the script it led to ran.
+    # The renderer followed it, so the browser saw /z.js's body as /r's.
+    seen = {s.src or s.body for s in result.scripts}
+    assert {cdn.url("/s.js"), cdn.url("/r"), "window.z = 1"} <= seen
+    assert cdn.url("/z.js") not in seen
+
+
+@browser
+async def test_with_the_guard_redirects_cant_reach_a_private_address(
+    fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    """Playwright doesn't route a redirect's next hop, so the renderer follows redirects:
+    a first-party URL redirecting to a private address is refused, not fetched."""
+    cdn.set("/secret", "window.secret = 1;", content_type="text/javascript")
+    fixture_site.set("/go.js", b"", 302, location=cdn.url("/secret"))
+    fixture_site.set("/away", b"", 302, location=cdn.url("/secret"))
+    fixture_site.page(
+        "/",
+        '<script src="/go.js"></script>'
+        '<script>setTimeout(function () { location.href = "/away"; }, 50);</script>',
+    )
+    renderer = _guarded(AddressGuard())
+    try:
+        result = await renderer.render(fixture_site.url("/"), [fixture_site.origin])
+        assert result.status is RenderStatus.OK, result.error
+        assert result.refused == [cdn.url("/secret")]
+        # The script's navigation off the allowlist (by a redirect) left the page in place.
+        assert "/away" in fixture_site.paths()
+        assert result.final_url == fixture_site.url("/")
+        # The page itself redirecting off the allowlist fails the render.
+        failed = await renderer.render(fixture_site.url("/away"), [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert failed.status is RenderStatus.FAILED
+    assert failed.error == f"the page navigated off the allowlist to {cdn.url('/secret')}"
+    assert cdn.paths() == []
+
+
+@browser
+async def test_with_the_guard_cookies_stay_with_the_first_origin(
+    fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    cdn.set("/land", "{}", content_type="application/json")
+    fixture_site.set("/hop", b"", 302, location=cdn.url("/land"))
+    fixture_site.page(
+        "/", '<script>document.cookie = "sid=s3cret"; fetch("/hop").catch(function () {});</script>'
+    )
+    renderer = _guarded(AddressGuard(allowed=parse_networks(["127.0.0.0/8"])))
+    try:
+        result = await renderer.render(fixture_site.url("/"), [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert result.status is RenderStatus.OK, result.error
+    assert fixture_site.headers["/hop"]["cookie"] == "sid=s3cret"
+    assert cdn.paths() == ["/land"]
+    assert "cookie" not in cdn.headers["/land"]
+
+
+@browser
+async def test_with_the_guard_the_browser_doesnt_resolve_off_site_names_itself(
+    fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    """The guard resolves vendor.test (which DNS can't), so the browser never connected."""
+    port = cdn.origin.rsplit(":", 1)[1]
+    cdn.set(
+        "/v.js",
+        'var v = document.createElement("script"); v.text = "window.v = 1";'
+        "document.head.appendChild(v);",
+        content_type="text/javascript",
+    )
+    fixture_site.page("/", f'<script src="http://vendor.test:{port}/v.js"></script>')
+
+    async def resolve(host: str, port: int) -> list[str]:
+        assert host == "vendor.test"
+        return ["127.0.0.1"]
+
+    renderer = _guarded(AddressGuard(allowed=parse_networks(["127.0.0.0/8"]), resolver=resolve))
+    try:
+        result = await renderer.render(fixture_site.url("/"), [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert result.status is RenderStatus.OK, result.error
+    assert "window.v = 1" in {s.body for s in result.scripts}
+    assert cdn.paths() == ["/v.js"]
+
+
+@browser
+async def test_with_the_guard_oversized_or_endless_responses_are_dropped(
+    fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    cdn.set(
+        "/big.js",
+        'var b = document.createElement("script"); b.text = "window.b = 1";'
+        "document.head.appendChild(b);" + " " * 500,
+        content_type="text/javascript",
+    )
+    cdn.set("/loop", b"", 302, location="/loop")
+    cdn.set("/ftp", b"", 302, location="ftp://files.test/x.js")
+    fixture_site.page(
+        "/",
+        f'<script src="{cdn.url("/big.js")}"></script><script src="{cdn.url("/loop")}"></script>'
+        f'<script src="{cdn.url("/ftp")}"></script>',
+    )
+    renderer = _guarded(
+        AddressGuard(allowed=parse_networks(["127.0.0.0/8"])),
+        max_response_bytes=400,  # the page fits; big.js doesn't
+        max_redirects=2,
+    )
+    try:
+        result = await renderer.render(fixture_site.url("/"), [fixture_site.origin])
+    finally:
+        await renderer.aclose()
+    assert result.status is RenderStatus.OK, result.error
+    # One hop for the oversized body, three for the loop (two redirects allowed), one for
+    # the redirect to ftp:. None is a refusal, and none reaches the browser.
+    assert (result.guarded_requests, result.refused_requests) == (5, 0)
+    assert cdn.paths().count("/loop") == 3
+    assert "window.b = 1" not in {s.body for s in result.scripts}

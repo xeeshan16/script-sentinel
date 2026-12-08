@@ -218,6 +218,9 @@ async def fetch_pages(
             ) as span:
                 rendered = await renderer.render(page_url, origins)
                 span.set_attribute("sentinel.render_status", rendered.status.value)
+                if rendered.guarded_requests:
+                    span.set_attribute("sentinel.render_guarded", rendered.guarded_requests)
+                    span.set_attribute("sentinel.render_refused", rendered.refused_requests)
         added = 0
         if rendered.status is RenderStatus.OK:
             added = merge_rendered(inventory, rendered).added

@@ -29,6 +29,18 @@ Implementations:
   downloaded, service workers are blocked, and a script's navigation off the site's
   allowlist is answered with an empty 204 so the browser stays put. A page that redirects
   off the allowlist fails to render.
+
+  With an :class:`~script_sentinel.netguard.AddressGuard` (``SENTINEL_BLOCK_PRIVATE_ADDRESSES``),
+  the browser makes no HTTP connections of its own. Every request (the page, scripts,
+  ``fetch()``, iframes, workers' requests) is intercepted and made by the renderer, which
+  follows redirects itself and hands the final answer back to the browser. Hops on the
+  site's own origins are exempt, as they are for the fetcher; every other hop goes through
+  the guard, so a request or a redirect to a host that resolves to a private, loopback or
+  link-local address is aborted and listed on the result. The redirects have to be
+  followed here: Playwright doesn't route a redirect's next hop, so the browser would
+  connect to it directly. Because the guard both checks and connects, a name that rebinds
+  between the two can't slip through either. WebSockets to other origins are closed
+  (counted on the result) whatever their address, since the guard can't carry them.
 * :class:`FakeRenderer`: returns canned results; tests and the demo use it.
 
 Rendering never fails a scan: a page that can't be rendered keeps its static inventory and
@@ -45,14 +57,17 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
+
+import httpx
 
 from script_sentinel.db.models import RenderStatus, ScriptDiscovery
 from script_sentinel.inventory import PageInventory, ParsedScript, classify_type, decode_data_url
-from script_sentinel.origins import MAX_URL_LENGTH, is_allowed
+from script_sentinel.netguard import AddressGuard, BlockedAddressError
+from script_sentinel.origins import MAX_URL_LENGTH, is_allowed, origin_of
 
 if TYPE_CHECKING:  # pragma: no cover
-    from playwright.async_api import Browser, Playwright, Route
+    from playwright.async_api import Browser, Playwright, Request, Route, WebSocketRoute
 
 # Resource types a render never downloads: nothing in them can add a script.
 BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
@@ -60,6 +75,32 @@ BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 _WORLD = "script-sentinel"
 # At most this many rendered scripts per page are kept; the rest become a warning.
 MAX_RENDERED_SCRIPTS = 500
+# At most this many refused URLs are listed on a result (all of them are counted).
+MAX_REFUSED_LISTED = 20
+# Request headers the renderer doesn't pass on when it makes a request for the browser:
+# connection-level ones, and the ones httpx sets itself.
+_DROPPED_REQUEST_HEADERS = frozenset(
+    {
+        "accept-encoding",
+        "connection",
+        "content-length",
+        "host",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+# Request headers that stay with the first origin when a redirect crosses to another.
+_FIRST_PARTY_HEADERS = frozenset({"authorization", "cookie"})
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+# Response headers that described the bytes on the wire, not the decoded body handed back.
+_DROPPED_RESPONSE_HEADERS = frozenset(
+    {"connection", "content-encoding", "content-length", "keep-alive", "transfer-encoding"}
+)
 
 
 class RendererUnavailableError(RuntimeError):
@@ -73,6 +114,8 @@ class RenderLimits:
     concurrency: int = 2  # pages rendered at once per process
     browser_path: str | None = None  # a Chromium binary instead of Playwright's own
     user_agent: str | None = None  # None keeps the browser's own
+    max_response_bytes: int = 5 * 1024 * 1024  # per request, with the address guard on
+    max_redirects: int = 5  # per request, with the address guard on
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +146,10 @@ class RenderResult:
     error: str | None = None
     elapsed_ms: int = 0
     blocked_requests: int = 0  # images, media and fonts not downloaded
+    guarded_requests: int = 0  # hops made for the browser through the address guard
+    refused_requests: int = 0  # of those, refused for a non-public address
+    refused: list[str] = field(default_factory=list)  # their URLs, first few, deduplicated
+    websockets_closed: int = 0  # off-site WebSockets closed because the guard was on
 
 
 class Renderer(Protocol):
@@ -163,6 +210,14 @@ def merge_rendered(
     static_bodies = Counter(
         _normalize_newlines(p.body) for p in inventory.scripts if p.body is not None
     )
+    if rendered.refused_requests:
+        listed = ", ".join(url[:200] for url in rendered.refused[:3])
+        more = len(rendered.refused) - 3
+        inventory.warnings.append(
+            f"the address guard refused {rendered.refused_requests} request(s) the rendered "
+            f"page made to non-public addresses: {listed}"
+            + (f" and {more} more" if more > 0 else "")
+        )
     position = len(inventory.scripts)
     inline = sum(1 for p in inventory.scripts if p.is_inline)
     added = detached = 0
@@ -383,19 +438,86 @@ def combine(
     return scripts
 
 
+def _off_site(url: str, origins: list[str]) -> bool:
+    """Whether a request to ``url`` leaves the site's own origins (WebSockets included)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return True
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme.lower(), parts.scheme.lower())
+    return not is_allowed(parts._replace(scheme=scheme).geturl(), origins)
+
+
+def _blocked(exc: BaseException) -> bool:
+    """Whether an httpx error came from the guard refusing an address (httpx wraps it)."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, BlockedAddressError):
+            return True
+        seen = seen.__cause__ or seen.__context__
+    return False
+
+
+class _ResponseTooLargeError(Exception):
+    pass
+
+
+@dataclass(slots=True)
+class _Guarded:
+    """What the address guard did during one render."""
+
+    forwarded: int = 0
+    refused_count: int = 0
+    refused: list[str] = field(default_factory=list)
+    websockets_closed: int = 0
+    left_allowlist: str | None = None  # where the page's own navigation was redirected
+
+    def refuse(self, url: str) -> None:
+        self.refused_count += 1
+        if url not in self.refused and len(self.refused) < MAX_REFUSED_LISTED:
+            self.refused.append(url)
+
+
 class PlaywrightRenderer:
     """Renders pages in headless Chromium (needs ``pip install 'script-sentinel[render]'``
-    and ``playwright install chromium``, or ``SENTINEL_RENDER_BROWSER_PATH``)."""
+    and ``playwright install chromium``, or ``SENTINEL_RENDER_BROWSER_PATH``).
+
+    With an ``address_guard``, the renderer makes the browser's requests itself, through
+    the guard off the site's origins (see the module docstring).
+    """
 
     def __init__(
-        self, limits: RenderLimits | None = None, *, clock: Callable[[], float] = time.monotonic
+        self,
+        limits: RenderLimits | None = None,
+        *,
+        address_guard: AddressGuard | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.limits = limits or RenderLimits()
+        self.address_guard = address_guard
         self._clock = clock
         self._semaphore = asyncio.Semaphore(max(1, self.limits.concurrency))
         self._lock = asyncio.Lock()
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
+        # (the site's own origins, everything else through the guard)
+        self._clients: tuple[httpx.AsyncClient, httpx.AsyncClient] | None = None
+
+    def _make_clients(self) -> tuple[httpx.AsyncClient, httpx.AsyncClient] | None:
+        if self.address_guard is None:
+            return None
+        if self._clients is None:
+
+            def client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+                return httpx.AsyncClient(
+                    transport=transport,
+                    follow_redirects=False,  # followed by hand, choosing a client per hop
+                    timeout=httpx.Timeout(self.limits.timeout_seconds),
+                    trust_env=False,
+                )
+
+            self._clients = (client(None), client(self.address_guard.transport()))
+        return self._clients
 
     async def _launch(self) -> Browser:
         async with self._lock:
@@ -424,6 +546,10 @@ class PlaywrightRenderer:
                 with suppress(Exception):
                     await self._playwright.stop()
                 self._playwright = None
+            if self._clients is not None:
+                for client in self._clients:
+                    await client.aclose()
+                self._clients = None
 
     async def render(self, url: str, allowed_origins: Sequence[str]) -> RenderResult:
         started = self._clock()
@@ -470,29 +596,59 @@ class PlaywrightRenderer:
             await cdp.send(
                 "Page.addScriptToEvaluateOnNewDocument", {"source": _RECORDER, "worldName": _WORLD}
             )
+            clients = self._make_clients()
+            guarded = _Guarded()
+            navigations = 0
 
             async def route(route: Route) -> None:
-                nonlocal blocked
+                nonlocal blocked, navigations
                 request = route.request
+                navigation = request.is_navigation_request() and request.frame == page.main_frame
+                navigations += navigation
                 if request.resource_type in BLOCKED_RESOURCE_TYPES:
                     blocked += 1
                     await route.abort("blockedbyclient")
-                elif (
-                    request.is_navigation_request()
-                    and request.frame == page.main_frame
-                    and not is_allowed(request.url, origins)
-                ):
+                elif navigation and not is_allowed(request.url, origins):
                     # A 204 answer to a navigation leaves the browser on the current page
                     # (aborting it would replace the page with an error page).
                     await route.fulfill(status=204)
+                elif clients is not None:
+                    await self._forward(
+                        route,
+                        request,
+                        origins,
+                        clients,
+                        guarded,
+                        navigation=navigation,
+                        first=navigation and navigations == 1,
+                    )
                 else:
                     await route.continue_()
 
-            await page.route("**/*", route)
+            async def close_socket(ws: WebSocketRoute) -> None:
+                guarded.websockets_closed += 1
+                await ws.close(code=1008, reason="script-sentinel: off-site WebSocket")
+
+            def left(where: str) -> RenderResult:
+                return RenderResult(
+                    url,
+                    RenderStatus.FAILED,
+                    final_url=where,
+                    error=f"the page navigated off the allowlist to {where[:200]}",
+                )
+
+            await context.route("**/*", route)
+            if clients is not None:
+                await context.route_web_socket(lambda u: _off_site(u, origins), close_socket)
             timeout = self.limits.timeout_seconds * 1000
             # Wait for the load event separately: a navigation the page starts and the
             # route answers with a 204 never commits, and goto would wait for it.
-            await page.goto(url, wait_until="commit", timeout=timeout)
+            try:
+                await page.goto(url, wait_until="commit", timeout=timeout)
+            except Exception:
+                if guarded.left_allowlist is not None:  # the page redirected off it
+                    return left(guarded.left_allowlist)
+                raise
             await page.wait_for_function(
                 "document.readyState === 'complete'", timeout=timeout, polling=100
             )
@@ -502,12 +658,7 @@ class PlaywrightRenderer:
                 )
             final_url = page.url
             if not is_allowed(final_url, origins):
-                return RenderResult(
-                    url,
-                    RenderStatus.FAILED,
-                    final_url=final_url,
-                    error=f"the page navigated off the allowlist to {final_url[:200]}",
-                )
+                return left(final_url)
             tree = await cdp.send("Page.getFrameTree")
             main_frame = tree["frameTree"]["frame"]["id"]
             ours = [ctx for frame, ctx in worlds if frame == main_frame]
@@ -529,7 +680,104 @@ class PlaywrightRenderer:
                 final_url=final_url,
                 scripts=scripts,
                 blocked_requests=blocked,
+                guarded_requests=guarded.forwarded,
+                refused_requests=guarded.refused_count,
+                refused=guarded.refused,
+                websockets_closed=guarded.websockets_closed,
             )
         finally:
             with suppress(Exception):
                 await context.close()
+
+    async def _forward(
+        self,
+        route: Route,
+        request: Request,
+        origins: list[str],
+        clients: tuple[httpx.AsyncClient, httpx.AsyncClient],
+        guarded: _Guarded,
+        *,
+        navigation: bool,
+        first: bool,
+    ) -> None:
+        """Make ``request`` for the browser and hand it the final answer.
+
+        Redirects are followed here, up to ``max_redirects``: hops on the site's origins
+        directly, the others through the guard (cookies and credentials stay with the first
+        origin). A redirect of the main frame off the allowlist stops: the first navigation
+        fails (and the render with it), a later one leaves the page where it was, as a
+        script's navigation off the allowlist does. Bodies are decoded here, so the encoding
+        headers go.
+        """
+        start = origin_of(request.url)
+        method = request.method
+        body = request.post_data_buffer
+        headers = {
+            name: value
+            for name, value in (await request.all_headers()).items()
+            if not name.startswith(":") and name.lower() not in _DROPPED_REQUEST_HEADERS
+        }
+        headers["accept-encoding"] = "gzip, deflate"
+        current = request.url
+        try:
+            async with asyncio.timeout(self.limits.timeout_seconds):
+                for _ in range(self.limits.max_redirects + 1):
+                    off_site = _off_site(current, origins)
+                    if navigation and off_site:
+                        guarded.left_allowlist = current
+                        if first:
+                            await route.abort("blockedbyclient")
+                        else:
+                            await route.fulfill(status=204)
+                        return
+                    hop_headers = (
+                        headers
+                        if origin_of(current) == start
+                        else {k: v for k, v in headers.items() if k not in _FIRST_PARTY_HEADERS}
+                    )
+                    guarded.forwarded += off_site
+                    client = clients[1] if off_site else clients[0]
+                    async with client.stream(
+                        method, current, headers=hop_headers, content=body
+                    ) as response:
+                        location = response.headers.get("location")
+                        if response.status_code in _REDIRECTS and location:
+                            current = urljoin(current, location)
+                            if urlsplit(current).scheme not in ("http", "https"):
+                                break
+                            if response.status_code == 303 or (
+                                response.status_code in (301, 302) and method == "POST"
+                            ):
+                                method, body = "GET", None
+                            continue
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in response.aiter_bytes():
+                            total += len(chunk)
+                            if total > self.limits.max_response_bytes:
+                                raise _ResponseTooLargeError
+                            chunks.append(chunk)
+                        break
+                else:
+                    response = None  # too many redirects
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, _ResponseTooLargeError) as exc:
+            if _blocked(exc):
+                guarded.refuse(current)
+                await route.abort("addressunreachable")
+            else:
+                await route.abort("failed")
+            return
+        if response is None or response.status_code in _REDIRECTS:
+            await route.abort("failed")  # too many redirects, or one to a non-http(s) URL
+            return
+        merged: dict[str, str] = {}
+        for name, value in response.headers.multi_items():
+            key = name.lower()
+            if key in _DROPPED_RESPONSE_HEADERS:
+                continue
+            if key in merged:
+                # Playwright takes one string per header; it splits set-cookie on newlines.
+                merged[key] += ("\n" if key == "set-cookie" else ", ") + value
+            else:
+                merged[key] = value
+        await route.fulfill(status=response.status_code, headers=merged, body=b"".join(chunks))

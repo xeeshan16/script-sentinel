@@ -358,7 +358,10 @@ class Settings(BaseSettings):
                 concurrency=self.render_concurrency,
                 browser_path=self.render_browser_path,
                 user_agent=self.render_user_agent,
-            )
+                max_response_bytes=self.max_script_bytes,
+                max_redirects=self.max_redirects,
+            ),
+            address_guard=self.address_guard(),
         )
 
     def make_explainer(self) -> Explainer:

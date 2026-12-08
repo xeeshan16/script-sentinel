@@ -104,11 +104,13 @@ class FixtureSite:
     def __init__(self) -> None:
         self.routes: dict[str, Route] = {}
         self.requests: list[tuple[str, str]] = []  # (path, user agent)
+        self.headers: dict[str, dict[str, str]] = {}  # path -> the last request's headers
         site = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 site.requests.append((self.path, self.headers.get("user-agent", "")))
+                site.headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
                 route = site.routes.get(self.path) or Route(b"not found", 404)
                 self.send_response(route.status)
                 headers = {"content-type": "text/html; charset=utf-8", **route.headers}

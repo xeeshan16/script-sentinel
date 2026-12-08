@@ -486,6 +486,12 @@ jobs:
             | jq -e '.detail.loaded_by == ["http://127.0.0.1:8001/widgets/v1/loader.js"]
                      and .detail.rendered_pages == ["http://127.0.0.1:8000/support.html"]
                      and .detail.hosts_added == ["collect.skim.test"]'
+          # With the address guard on, the browser can't reach the CDN on a loopback
+          # address either: the loader is refused and the snapshot says so.
+          SENTINEL_BLOCK_PRIVATE_ADDRESSES=true .venv/bin/sentinel scan run help --json > "$scan"
+          jq -e '.snapshots[0].render.status == "ok"
+                 and (.snapshots[0].warnings
+                      | any(startswith("the address guard refused 1 request(s)")))' "$scan"
 
       - name: Smoke test evidence exports and explanations
         env:
