@@ -1394,3 +1394,56 @@ I'd do next" list; mark the project completed.
 
 **Project complete.** 14 of 14 milestones shipped. What's next is in the README's "What
 I'd do next".
+
+## Maintenance (2026-12-08): the address guard covers the renderer and webhook registration
+
+The "Guard the renderer's traffic … and check webhook URLs when they are registered" item
+from "What I'd do next", which day 14's log listed as a known limitation.
+
+**The gap.** With `SENTINEL_BLOCK_PRIVATE_ADDRESSES` on, script downloads and webhook
+deliveries were guarded, but headless Chromium connected wherever the page told it to: a
+script, `fetch()`, iframe or worker request aimed at `169.254.169.254` or an internal host
+went straight out from the worker's network. Webhook URLs on loopback or private addresses
+were accepted and only failed at delivery.
+
+**What changed**
+
+- With the guard on, the renderer makes the browser's requests itself. Every request
+  (the page, scripts, `fetch()`, iframes, workers' requests, all routed at the context
+  level) is fetched with httpx and handed back with `route.fulfill`. Hops on the site's own
+  origins go straight out, as they do for the fetcher; every other hop goes through the
+  guard's transport, which resolves, checks and connects to the checked address, so DNS
+  rebinding can't get past it either. Refused requests are aborted, counted and listed on
+  the render result, and the snapshot gets a warning naming them.
+- The renderer follows redirects itself. My first version forwarded only the first hop
+  and passed redirects back to the browser; the off-site test showed `/z.js` being fetched
+  without going through the route, because Playwright doesn't route a redirect's next hop.
+  That meant a first-party URL redirecting to a private address would have bypassed the
+  guard. Now each hop is chosen and checked here (up to `SENTINEL_MAX_REDIRECTS`), 303 and
+  POST-on-301/302 become GET, cookies and `Authorization` stay with the first origin, and a
+  main-frame redirect off the allowlist fails the first navigation (with the existing
+  "navigated off the allowlist" error) or leaves the page in place for a later one.
+  Bodies are capped at `SENTINEL_MAX_SCRIPT_BYTES` and decoded before they're handed back.
+- WebSockets to other origins are closed with the guard on (the guard can't carry them)
+  and counted on the result.
+- Webhooks: `create_webhook`/`update_webhook` (API, CLI) resolve a new URL's host through
+  the guard and refuse a non-public address with a validation error (422, exit code 2)
+  that names the address and the allowlist setting. Deliveries are still checked; a host
+  that doesn't resolve yet is accepted for that reason. A URL with an out-of-range port is
+  rejected up front.
+- CI's rendering smoke step now also scans with the guard on and checks the warning.
+
+**Checks**
+
+- Against the local demo (SQLite, headless Chromium): guard off renders 4 extra scripts as
+  before; guard on refuses the CDN loader on 127.0.0.1:8001 (`scripts_added` 2, warning
+  `the address guard refused 1 request(s) the rendered page made to non-public addresses:
+  http://127.0.0.1:8001/widgets/v1/loader.js`, the scanner's own download refused too);
+  guard on with `127.0.0.0/8` allowed renders all 4 again.
+
+**Known limitations**
+
+- With the guard on, a redirected script's body reaches the browser under its first URL,
+  so that URL is what's inventoried (the scanner's download follows the redirect anyway).
+- `<link rel=preconnect>` hints can still open a bare TCP connection, and WebRTC isn't
+  blocked. Both are in the README and the threat model.

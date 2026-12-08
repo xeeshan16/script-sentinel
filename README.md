@@ -128,7 +128,7 @@ alerted anyone (`warn`).
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
-| Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14 |
+| Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
 
 ## How it works
@@ -636,7 +636,12 @@ erDiagram
   connects to the address that was checked, so DNS rebinding can't swap in another one; TLS
   still verifies the certificate against the URL's host name. Pages and scripts on a site's
   own allowed origins are exempt (the operator listed them), but a redirect off them isn't.
-  `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST` lists exceptions as CIDRs.
+  The headless browser is covered too: with the guard on it opens no HTTP connections of
+  its own (see [rendering](#render-pages-to-see-what-loads-at-runtime)). Registering or
+  re-pointing a webhook at such an address is refused straight away (422, or exit code 2),
+  so the mistake shows up then rather than as a failed delivery; deliveries are still
+  checked, since a name can resolve differently later. `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`
+  lists exceptions as CIDRs.
 - **Portable schema.** Enums are `VARCHAR` + `CHECK`, JSON is `JSONB` on PostgreSQL, and
   timestamps are timezone-aware UTC on both PostgreSQL and SQLite. A test asserts the ORM
   models and the hand-written migrations match. SQLite migrations run with foreign keys
@@ -1576,6 +1581,20 @@ How it works:
   never downloaded, service workers are blocked, a script's navigation off the allowlist is
   answered with an empty `204` so the browser stays put, and a page that redirects off the
   allowlist fails to render.
+- With `SENTINEL_BLOCK_PRIVATE_ADDRESSES` on, the browser makes no HTTP connections itself.
+  Every request it makes (the page, scripts, `fetch()`, iframes, workers' requests) is
+  intercepted and made by the renderer, which follows redirects itself (up to
+  `SENTINEL_MAX_REDIRECTS`, each body capped at `SENTINEL_MAX_SCRIPT_BYTES`) and hands the
+  final answer back. Hops on the site's own origins go straight out; every other hop goes
+  through the guard, so a script, iframe or redirect aimed at `169.254.169.254` or an
+  internal host is aborted, and the snapshot warns: `the address guard refused 1
+  request(s) the rendered page made to non-public addresses: http://127.0.0.1:8001/...`.
+  Cookies and `Authorization` stay with the first origin when a redirect crosses to
+  another. WebSockets to other origins are closed, since the guard can't carry them. The
+  redirects have to be followed by the renderer because Playwright doesn't route a
+  redirect's next hop: the browser would connect to it directly. One side effect: the
+  browser sees a redirected script's body under its first URL, so that URL is the one
+  inventoried (the scanner's own download follows the redirect, as before).
 - Rendering never fails a scan: a page that can't be rendered keeps its static inventory
   and its snapshot says why (`failed`, or `unavailable` when `SENTINEL_RENDERER` is off).
 
@@ -1868,7 +1887,7 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_MAX_PAGE_BYTES` | `2097152` | Larger pages are reported as `too_large` instead of parsed |
 | `SENTINEL_MAX_SCRIPT_BYTES` | `5242880` | Larger external scripts are reported as `too_large` instead of hashed |
 | `SENTINEL_MAX_REDIRECTS` | `5` | Redirect hops per page or script |
-| `SENTINEL_BLOCK_PRIVATE_ADDRESSES` | `false` | Refuse script downloads off a site's own origins, and webhook deliveries, to private, loopback, link-local and other non-public addresses. Off so the local demo works; `true` in `compose.yaml`; turn it on in production |
+| `SENTINEL_BLOCK_PRIVATE_ADDRESSES` | `false` | Refuse script downloads and headless-browser requests off a site's own origins, and webhook deliveries (and registrations), to private, loopback, link-local and other non-public addresses. Off so the local demo works; `true` in `compose.yaml`; turn it on in production |
 | `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST` | none | Comma-separated CIDRs (or addresses) that stay reachable with the guard on, e.g. an internal webhook receiver's network |
 | `SENTINEL_SCAN_CONCURRENCY` | `4` | Pages fetched at once during a scan |
 | `SENTINEL_CSP_MAX_BODY_BYTES` | `65536` | Larger report requests get `413` (1 KiB to 1 MiB) |
@@ -2065,8 +2084,10 @@ knowing before you rely on it:
   stored export can rewrite history. Webhook secrets are stored in plain text.
 - **Keys are bearer tokens** with roles but no per-site scope, and failed attempts are
   counted, not rate-limited. The CSP rate limit is per API process.
-- **The address guard is opt-in outside Compose,** and it doesn't cover the headless
-  browser's own subresource requests.
+- **The address guard is opt-in outside Compose.** With it on, the headless browser's HTTP
+  requests go through it, but a `<link rel=preconnect>` hint can still make Chromium open
+  a TCP connection (no request is sent), and WebRTC isn't blocked; run the renderer on a
+  network that can't reach internal services if that matters.
 
 ## What I'd do next
 
@@ -2078,8 +2099,6 @@ knowing before you rely on it:
 - **Scope keys to sites** and rate-limit failed authentication; add OIDC for people.
 - **A shared rate limit** for the CSP collector (PostgreSQL or Redis), so replicas share one
   budget.
-- **Guard the renderer's traffic** through Playwright request interception, and check
-  webhook URLs when they are registered, not only when delivered.
 - **A small triage UI** over the API: the inventory, pending approvals, findings with their
   diffs, and the evidence report.
 
