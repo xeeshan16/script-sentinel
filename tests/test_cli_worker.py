@@ -111,6 +111,21 @@ def test_webhook_commands(url: str) -> None:
     assert _invoke("webhooks", "remove", "ops")[0] == 1
 
 
+def test_webhook_commands_refuse_private_addresses_with_the_guard_on(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SENTINEL_BLOCK_PRIVATE_ADDRESSES", "true")
+    code, out = _invoke("webhooks", "add", "local", "http://127.0.0.1:9/hook")
+    assert code == 2
+    assert "webhook URL refused" in out
+    assert "non-public address (127.0.0.1)" in out
+    assert _invoke("webhooks", "add", "ops", "https://hooks.test/a")[0] == 0
+    code, out = _invoke("webhooks", "update", "ops", "--endpoint", "http://127.0.0.1:9/")
+    assert code == 2
+    assert "webhook URL refused" in out
+    assert _invoke("webhooks", "update", "ops", "--disable")[0] == 0
+
+
 def test_worker_once_delivers_a_signed_test_message(
     url: str, fixture_site: FixtureSite, tmp_path: Path
 ) -> None:

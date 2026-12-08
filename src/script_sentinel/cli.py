@@ -2647,6 +2647,7 @@ def webhooks_add(
             events=events or webhooks.DEFAULT_EVENTS,
             min_severity=min_severity or Severity.MEDIUM,
             fmt=fmt or WebhookFormat.JSON,
+            address_guard=Settings().address_guard(),
         )
 
     hook = _run(url, work)
@@ -2704,6 +2705,7 @@ def webhooks_update(
             min_severity=min_severity,
             fmt=fmt,
             enabled=enabled,
+            address_guard=Settings().address_guard() if target is not None else None,
         )
         names = await webhooks.site_names(session, [hook])
         return hook, names.get(hook.site_id) if hook.site_id else None

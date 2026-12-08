@@ -46,6 +46,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import select, update
@@ -66,7 +67,7 @@ from script_sentinel.db.models import (
     utcnow,
 )
 from script_sentinel.metrics import WEBHOOK_ATTEMPTS
-from script_sentinel.netguard import AddressGuard
+from script_sentinel.netguard import AddressGuard, BlockedAddressError
 from script_sentinel.sites import (
     ConflictError,
     NotFoundError,
@@ -273,7 +274,37 @@ def validate_url(url: str) -> str:
         raise ValidationError("webhook URLs must not have a fragment")
     if len(url) > 2048:
         raise ValidationError("webhook URLs are at most 2048 characters")
+    try:
+        parts.port  # noqa: B018 - raises on a port that isn't a number in range
+    except ValueError as exc:
+        raise ValidationError("webhook URLs need a port between 0 and 65535") from exc
     return url
+
+
+# How long registering a webhook waits for its host to resolve.
+REGISTRATION_RESOLVE_SECONDS = 5.0
+
+
+async def check_destination(url: str, guard: AddressGuard | None) -> None:
+    """Refuse a webhook URL whose host resolves to an address ``guard`` refuses.
+
+    This gives the person registering the webhook the answer straight away instead of in
+    a failed delivery later. It is not the boundary: every delivery connects through the
+    guard again, so a name that resolves to a public address today and a private one
+    tomorrow is still refused. A host that doesn't resolve yet is accepted for the same
+    reason (its deliveries fail until it does).
+    """
+    if guard is None:
+        return
+    parts = urlsplit(url)
+    assert parts.hostname is not None  # validate_url checked it
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        await guard.resolve(parts.hostname, port, REGISTRATION_RESOLVE_SECONDS)
+    except BlockedAddressError as exc:
+        raise ValidationError(f"webhook URL refused: {exc}") from exc
+    except (httpcore.ConnectError, httpcore.ConnectTimeout):
+        return
 
 
 def validate_events(events: Sequence[str]) -> list[str]:
@@ -298,21 +329,28 @@ async def create_webhook(
     min_severity: Severity = Severity.MEDIUM,
     fmt: WebhookFormat = WebhookFormat.JSON,
     secret: str | None = None,
+    address_guard: AddressGuard | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> Webhook:
-    """Register an endpoint. The returned object carries the secret; show it once."""
+    """Register an endpoint. The returned object carries the secret; show it once.
+
+    With an ``address_guard``, a URL whose host resolves to an address it refuses is a
+    :class:`ValidationError` (see :func:`check_destination`).
+    """
     if secret is not None:
         try:
             secret_key(secret)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
     site = await get_site(session, site_name) if site_name else None
+    url = validate_url(url)
+    await check_destination(url, address_guard)
     now = clock()
     hook = Webhook(
         id=uuid.uuid4(),
         name=validate_site_name(name),
         site_id=site.id if site else None,
-        url=validate_url(url),
+        url=url,
         secret=secret or new_secret(),
         events=validate_events(events),
         min_severity=min_severity,
@@ -358,11 +396,15 @@ async def update_webhook(
     min_severity: Severity | None = None,
     fmt: WebhookFormat | None = None,
     enabled: bool | None = None,
+    address_guard: AddressGuard | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> Webhook:
+    """Change a webhook; a new ``url`` is checked like :func:`create_webhook` checks one."""
     hook = await get_webhook(session, name)
     if url is not None:
-        hook.url = validate_url(url)
+        url = validate_url(url)
+        await check_destination(url, address_guard)
+        hook.url = url
     if events is not None:
         hook.events = validate_events(events)
     if min_severity is not None:

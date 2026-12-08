@@ -30,7 +30,7 @@ from script_sentinel.api.schemas import (
     WebhookTestOut,
     WebhookUpdate,
 )
-from script_sentinel.api.sites import Session
+from script_sentinel.api.sites import AppSettings, Session
 from script_sentinel.db.models import DeliveryStatus, EventKind, Severity, Webhook, WebhookFormat
 
 router = APIRouter(tags=["alerts"])
@@ -91,8 +91,14 @@ def _webhook(hook: Webhook, names: dict[uuid.UUID, str]) -> WebhookOut:
 
 
 @router.post("/v1/webhooks", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
-async def create_webhook(who: Admin, body: WebhookCreate, session: Session) -> WebhookCreated:
-    """Register a webhook. The response carries its secret; it is not shown again."""
+async def create_webhook(
+    who: Admin, body: WebhookCreate, session: Session, settings: AppSettings
+) -> WebhookCreated:
+    """Register a webhook. The response carries its secret; it is not shown again.
+
+    With ``SENTINEL_BLOCK_PRIVATE_ADDRESSES`` on, a URL whose host resolves to a private,
+    loopback or link-local address is refused with 422.
+    """
     hook = await webhooks.create_webhook(
         session,
         name=body.name,
@@ -101,6 +107,7 @@ async def create_webhook(who: Admin, body: WebhookCreate, session: Session) -> W
         events=body.events or webhooks.DEFAULT_EVENTS,
         min_severity=body.min_severity or Severity.MEDIUM,
         fmt=body.format or WebhookFormat.JSON,
+        address_guard=settings.address_guard(),
     )
     names = await webhooks.site_names(session, [hook])
     return WebhookCreated(**_webhook(hook, names).model_dump(), secret=hook.secret)
@@ -121,9 +128,10 @@ async def get_webhook(who: Admin, name: str, session: Session) -> WebhookOut:
 
 @router.patch("/v1/webhooks/{name}", responses=_ERRORS)
 async def update_webhook(
-    who: Admin, name: str, body: WebhookUpdate, session: Session
+    who: Admin, name: str, body: WebhookUpdate, session: Session, settings: AppSettings
 ) -> WebhookOut:
-    """Change a webhook. A disabled webhook keeps its pending deliveries for later."""
+    """Change a webhook. A disabled webhook keeps its pending deliveries for later. A new
+    URL is checked like one being registered."""
     hook = await webhooks.update_webhook(
         session,
         name,
@@ -132,6 +140,7 @@ async def update_webhook(
         min_severity=body.min_severity,
         fmt=body.format,
         enabled=body.enabled,
+        address_guard=settings.address_guard(),
     )
     return _webhook(hook, await webhooks.site_names(session, [hook]))
 

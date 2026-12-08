@@ -16,7 +16,7 @@ import trustme
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from script_sentinel import scanner, sites
+from script_sentinel import scanner, sites, webhooks
 from script_sentinel.config import Settings
 from script_sentinel.db.models import ScanTrigger, ScriptFetchOutcome
 from script_sentinel.fetch import PageFetcher
@@ -362,6 +362,71 @@ async def test_webhook_delivery_to_a_private_address_is_refused(cdn: FixtureSite
     assert result.error is not None
     assert "non-public address (127.0.0.1)" in result.error
     assert cdn.paths() == []
+
+
+async def test_webhook_destinations_are_checked_when_registered() -> None:
+    guard = AddressGuard(
+        allowed=parse_networks(["10.20.0.0/16"]),
+        resolver=resolver_for(
+            {
+                "hooks.example": ["93.184.216.34"],
+                "metadata.example": ["169.254.169.254"],
+                "internal.example": ["10.20.1.5"],
+                "127.0.0.1": ["127.0.0.1"],
+            }
+        ),
+    )
+    await webhooks.check_destination("https://hooks.example/a", guard)
+    await webhooks.check_destination("http://internal.example:8080/a", guard)  # allowlisted
+    # A host that doesn't resolve yet is accepted: every delivery is checked again.
+    await webhooks.check_destination("https://nowhere.example/a", guard)
+    for url in ("http://metadata.example/latest", "http://127.0.0.1:9/hook"):
+        with pytest.raises(sites.ValidationError, match=r"webhook URL refused: .*non-public"):
+            await webhooks.check_destination(url, guard)
+    await webhooks.check_destination("http://127.0.0.1:9/hook", None)  # guard off
+
+
+async def test_webhook_resolution_uses_the_urls_port() -> None:
+    seen: list[tuple[str, int]] = []
+
+    async def record(host: str, port: int) -> list[str]:
+        seen.append((host, port))
+        return ["93.184.216.34"]
+
+    guard = AddressGuard(resolver=record)
+    for url in (
+        "https://a.example/",
+        "http://b.example/",
+        "https://c.example:8443/",
+        "http://[2001:db8::1]:81/",
+    ):
+        await webhooks.check_destination(url, guard)
+    assert seen == [("a.example", 443), ("b.example", 80), ("c.example", 8443), ("2001:db8::1", 81)]
+
+
+async def test_registering_a_webhook_on_a_private_address_is_refused(
+    session: AsyncSession,
+) -> None:
+    guard = AddressGuard(
+        resolver=resolver_for({"hooks.example": ["93.184.216.34"], "127.0.0.1": ["127.0.0.1"]})
+    )
+    with pytest.raises(sites.ValidationError, match=r"non-public address \(127\.0\.0\.1\)"):
+        await webhooks.create_webhook(
+            session, name="local", url="http://127.0.0.1:9/hook", address_guard=guard
+        )
+    hook = await webhooks.create_webhook(
+        session, name="ops", url="https://hooks.example/a", address_guard=guard
+    )
+    with pytest.raises(sites.ValidationError, match="webhook URL refused"):
+        await webhooks.update_webhook(
+            session, "ops", url="http://127.0.0.1:9/hook", address_guard=guard
+        )
+    assert hook.url == "https://hooks.example/a"
+    # Other changes don't resolve anything.
+    updated = await webhooks.update_webhook(session, "ops", enabled=False, address_guard=guard)
+    assert updated.enabled is False
+    # Without a guard, nothing is resolved (the local demo registers a loopback receiver).
+    await webhooks.create_webhook(session, name="demo", url="http://127.0.0.1:9/hook")
 
 
 # Settings

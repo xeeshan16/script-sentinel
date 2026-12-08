@@ -3,6 +3,8 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from script_sentinel import webhooks
+from script_sentinel.app import create_app
+from script_sentinel.config import Settings
 from tests.conftest import FixtureSite
 
 
@@ -117,7 +119,37 @@ def test_webhook_errors(client: TestClient) -> None:
     assert create() == 409
     assert client.patch("/v1/webhooks/nope", json={}).status_code == 404
     assert client.patch("/v1/webhooks/x", json={"url": "nope"}).status_code == 422
+    assert client.patch("/v1/webhooks/x", json={"url": "https://h.test:99999/"}).status_code == 422
     assert client.post("/v1/webhooks/nope/test").status_code == 404
     assert client.get("/v1/webhooks/nope/deliveries").status_code == 404
     missing = "/v1/deliveries/00000000-0000-0000-0000-000000000000/retry"
     assert client.post(missing).status_code == 404
+
+
+def test_webhooks_on_private_addresses_are_refused_with_the_guard_on(database_url: str) -> None:
+    settings = Settings(database_url=database_url, block_private_addresses=True)
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            "/v1/webhooks", json={"name": "local", "url": "http://127.0.0.1:9/hook"}
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"].startswith("webhook URL refused: refused to connect")
+        assert "SENTINEL_PRIVATE_ADDRESS_ALLOWLIST" in response.json()["detail"]
+        # .test names never resolve; they are accepted and checked again on delivery.
+        created = client.post("/v1/webhooks", json={"name": "ops", "url": "https://h.test/"})
+        assert created.status_code == 201, created.text
+        moved = client.patch("/v1/webhooks/ops", json={"url": "http://[::1]:9/hook"})
+        assert moved.status_code == 422
+        assert "non-public address (::1)" in moved.json()["detail"]
+        assert client.get("/v1/webhooks/ops").json()["url"] == "https://h.test/"
+
+    allowed = Settings(
+        database_url=database_url,
+        block_private_addresses=True,
+        private_address_allowlist="127.0.0.0/8",
+    )
+    with TestClient(create_app(allowed)) as client:
+        response = client.post(
+            "/v1/webhooks", json={"name": "local", "url": "http://127.0.0.1:9/hook"}
+        )
+        assert response.status_code == 201, response.text
