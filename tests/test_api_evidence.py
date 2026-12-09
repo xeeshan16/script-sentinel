@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from script_sentinel import evidence
+from script_sentinel import evidence, signing
 from script_sentinel.app import create_app
 from script_sentinel.config import Settings
 from script_sentinel.explain import LlmExplainer
@@ -129,3 +130,25 @@ def test_the_app_uses_and_closes_the_configured_explainer(
     assert body["model"] == "tiny"
     assert body["summary"] == "Card data leaves."
     assert len(seen) == 1
+
+
+def test_exports_are_signed_when_a_key_is_configured(database_url: str, tmp_path: Path) -> None:
+    key_path = tmp_path / "evidence.key"
+    key, public_path = signing.write_key_pair(key_path)
+    settings = Settings(database_url=database_url, evidence_signing_key_file=str(key_path))
+    with TestClient(create_app(settings)) as client:
+        client.post("/v1/sites", json={"name": "shop", "allowed_origins": ["https://shop.test"]})
+        doc = client.get("/v1/sites/shop/evidence").json()
+        markdown = client.get("/v1/sites/shop/evidence", params={"format": "markdown"}).text
+    key_id = signing.key_id(key.public_key())
+    assert doc["signature"]["key_id"] == key_id
+    assert evidence.verify_document(doc, [signing.load_public_key(public_path)]) == []
+    assert f"- **Signature:** Ed25519, key `{key_id}`" in markdown
+
+
+def test_the_api_does_not_start_with_a_bad_signing_key(database_url: str, tmp_path: Path) -> None:
+    settings = Settings(
+        database_url=database_url, evidence_signing_key_file=str(tmp_path / "missing.key")
+    )
+    with pytest.raises(signing.SigningError, match="can't read the signing key"):
+        create_app(settings)

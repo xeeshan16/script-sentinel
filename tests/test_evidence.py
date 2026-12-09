@@ -11,10 +11,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from script_sentinel import audit, authorization, evidence, explain, findings, scanner, sites
+from script_sentinel import (
+    audit,
+    authorization,
+    evidence,
+    explain,
+    findings,
+    scanner,
+    signing,
+    sites,
+)
 from script_sentinel.db.models import (
     AuthorizationEvent,
     DeliveryStatus,
@@ -574,6 +584,69 @@ async def test_documents_verify_and_detect_edits(session: AsyncSession, shop: Sh
     assert evidence.verify_document({**saved, "digest": {"algorithm": "md5"}}) == [
         "the document has no sha256 digest"
     ]
+
+
+async def test_signed_documents_verify_against_the_trusted_key(
+    session: AsyncSession, shop: Shop
+) -> None:
+    await _register(session, shop)
+    await _scan(session, START)
+    signer = signing.Signer(Ed25519PrivateKey.generate())
+    public = signer.key.public_key()
+    doc = json.loads(json.dumps(await _build(session, START + DAY, signer=signer)))
+    assert doc["signature"]["key_id"] == signer.key_id
+    # Signing doesn't change the digest: an unsigned export of the same data has it too.
+    unsigned = await _build(session, START + DAY)
+    assert doc["digest"] == unsigned["digest"]
+    assert evidence.verify_document(doc) == []
+    assert evidence.verify_document(doc, [public]) == []
+    check = evidence.signature_check(doc, [public])
+    assert check.ok
+    assert check.trusted
+    assert check.key_id == signer.key_id
+    assert await evidence.verify_against(session, doc) == []
+
+    # Unsigned documents still verify on their own, but not against a trusted key.
+    assert evidence.verify_document(unsigned) == []
+    assert evidence.verify_document(unsigned, [public]) == [
+        "the document is not signed, and a trusted public key was given"
+    ]
+
+    # Edit, recompute the digest and keep the old signature: the signature breaks.
+    edited = copy.deepcopy(doc)
+    edited["result"] = {"pass": 10, "warn": 0, "fail": 0}
+    edited["digest"]["value"] = evidence.canonical_digest(edited)
+    assert evidence.verify_document(edited) == [
+        f"the signature by key {signer.key_id} doesn't match: the document changed after signing"
+    ]
+    # Strip the signature: fine on its own, refused against the trusted key.
+    stripped = {k: v for k, v in edited.items() if k != "signature"}
+    assert evidence.verify_document(stripped) == []
+    assert evidence.verify_document(stripped, [public]) == [
+        "the document is not signed, and a trusted public key was given"
+    ]
+    # Re-sign with another key: intact, but not by the trusted key.
+    forger = signing.Signer(Ed25519PrivateKey.generate())
+    forged = evidence.sign(copy.deepcopy(edited), forger)
+    assert evidence.verify_document(forged) == []
+    assert evidence.verify_document(forged, [public]) == [
+        f"signed by key {forger.key_id}, which is not a trusted key ({signer.key_id})"
+    ]
+    # Signing again replaces the signature rather than signing the old one.
+    assert (
+        evidence.sign(copy.deepcopy(forged), signer)["signature"]
+        == evidence.sign(copy.deepcopy(stripped), signer)["signature"]
+    )
+
+
+async def test_markdown_states_the_signature(session: AsyncSession, shop: Shop) -> None:
+    await _register(session, shop)
+    await _scan(session, START)
+    signer = signing.Signer(Ed25519PrivateKey.generate())
+    signed = evidence.render_markdown(await _build(session, START + DAY, signer=signer))
+    assert f"- **Signature:** Ed25519, key `{signer.key_id}`\n" in signed
+    unsigned = evidence.render_markdown(await _build(session, START + DAY))
+    assert "- **Signature:** not signed\n" in unsigned
 
 
 async def test_verify_against_detects_a_rewritten_or_shortened_trail(

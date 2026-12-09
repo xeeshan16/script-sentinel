@@ -556,13 +556,40 @@ jobs:
           test $? -eq 1
           set -e
           .venv/bin/sentinel evidence render "$ev/gaps.json" | grep -q '^| \*\*FAIL\*\* | 11.6.1 | Detected changes were responded to |'
+          # Signed exports verify against the public key. A copy that was edited, re-digested
+          # and re-signed with another key, or stripped of its signature, doesn't.
+          .venv/bin/sentinel evidence keygen "$ev/signing.key"
+          .venv/bin/sentinel evidence keygen "$ev/forger.key"
+          .venv/bin/sentinel evidence export demo --signing-key "$ev/signing.key" -o "$ev/signed.json"
+          .venv/bin/sentinel evidence verify "$ev/signed.json" --public-key "$ev/signing.key.pub" --against-db
+          .venv/bin/python - "$ev" <<'PY'
+          import json, pathlib, sys
+          from script_sentinel import evidence, signing
+          ev = pathlib.Path(sys.argv[1])
+          doc = json.loads((ev / "signed.json").read_text())
+          doc["result"] = {"pass": 10, "warn": 0, "fail": 0}
+          doc["digest"]["value"] = evidence.canonical_digest(doc)
+          forger = signing.Signer(signing.load_private_key(ev / "forger.key"))
+          (ev / "forged.json").write_text(json.dumps(evidence.sign(dict(doc), forger)))
+          del doc["signature"]
+          (ev / "stripped.json").write_text(json.dumps(doc))
+          PY
+          for copy in forged stripped; do
+            .venv/bin/sentinel evidence verify "$ev/$copy.json"
+            set +e
+            .venv/bin/sentinel evidence verify "$ev/$copy.json" --public-key "$ev/signing.key.pub"
+            test $? -eq 1
+            set -e
+          done
           # The same over HTTP.
           # The API wants a key; the CLI issues one straight into the database.
           auth="authorization: Bearer $(.venv/bin/sentinel keys create smoke-evidence --role admin --token-only)"
-          .venv/bin/sentinel serve --port 8080 &
+          SENTINEL_EVIDENCE_SIGNING_KEY_FILE="$ev/signing.key" .venv/bin/sentinel serve --port 8080 &
           api=$!
           for _ in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
-          curl -H "$auth" -sf 'localhost:8080/v1/sites/demo/evidence?days=7' | jq -e '.result.fail == 2'
+          curl -H "$auth" -sf 'localhost:8080/v1/sites/demo/evidence?days=7' -o "$ev/api.json"
+          jq -e '.result.fail == 2' "$ev/api.json"
+          .venv/bin/sentinel evidence verify "$ev/api.json" --public-key "$ev/signing.key.pub"
           curl -H "$auth" -sf -D - -o /dev/null 'localhost:8080/v1/sites/demo/evidence?format=markdown' \
             | grep -qi '^content-type: text/markdown'
           curl -H "$auth" -sf -X POST "localhost:8080/v1/findings/$finding/explain" \

@@ -115,12 +115,12 @@ def test_export_to_a_file_then_verify_and_render(shop: list[str], tmp_path: Path
 
     code, out = _invoke("evidence", "verify", str(path))
     assert code == 0
-    assert out.startswith(f"{path}: digest verified (shop, ")
+    assert out.startswith(f"{path}: digest verified, not signed (shop, ")
     code, out = _invoke("evidence", "verify", str(path), "--against-db", *shop)
     assert code == 0
     assert "and the database still holds its audit head" in out
     code, out = _invoke("evidence", "verify", str(path), "--json")
-    assert json.loads(out) == {"file": str(path), "ok": True, "problems": []}
+    assert json.loads(out) == {"file": str(path), "ok": True, "problems": [], "signature": None}
 
     code, out = _invoke("evidence", "render", str(path))
     assert code == 0
@@ -215,3 +215,108 @@ def test_findings_explain_falls_back_when_the_llm_is_unreachable(shop: list[str]
         result.stderr
     )
     assert "  explained by builtin (not stored); advisory" in result.stdout
+
+
+def _keygen(tmp_path: Path, name: str, env: dict[str, str] | None = None) -> tuple[Path, str]:
+    key = tmp_path / name
+    code, out = _invoke("evidence", "keygen", str(key), env=env)
+    assert code == 0, out
+    key_id = out.strip().rsplit(" ", 1)[-1]
+    assert out == f"wrote {key} (private) and {key}.pub (public); key id {key_id}\n"
+    return key, key_id
+
+
+def test_signed_exports_verify_against_the_public_key(shop: list[str], tmp_path: Path) -> None:
+    key, key_id = _keygen(tmp_path, "evidence.key")
+    other, other_id = _keygen(tmp_path, "other.key")
+    path = tmp_path / "evidence.json"
+    code, out = _invoke(
+        "evidence", "export", "shop", "--signing-key", str(key), "-o", str(path), *shop
+    )
+    assert code == 0
+    assert out.endswith(f"; signed by key {key_id}\n")
+    assert json.loads(path.read_text())["signature"]["key_id"] == key_id
+
+    code, out = _invoke(
+        "evidence", "verify", str(path), "--public-key", f"{key}.pub", "--against-db", *shop
+    )
+    assert code == 0, out
+    assert out.startswith(
+        f"{path}: digest verified, signed by trusted key {key_id} and the database still "
+        "holds its audit head (shop, "
+    )
+    code, out = _invoke("evidence", "verify", str(path))
+    assert code == 0
+    assert f"signature by key {key_id} intact (give --public-key to check who signed)" in out
+    code, out = _invoke("evidence", "verify", str(path), "--public-key", f"{key}.pub", "--json")
+    assert json.loads(out)["signature"] == {"key_id": key_id, "trusted": True}
+
+    # Any of several trusted keys will do (key rotation); a different key alone won't.
+    code, _ = _invoke(
+        "evidence",
+        "verify",
+        str(path),
+        "--public-key",
+        f"{other}.pub",
+        "--public-key",
+        f"{key}.pub",
+    )
+    assert code == 0
+    code, out = _invoke("evidence", "verify", str(path), "--public-key", f"{other}.pub")
+    assert code == 1
+    assert f"signed by key {key_id}, which is not a trusted key ({other_id})" in out
+    code, out = _invoke("evidence", "render", str(path), "--public-key", f"{other}.pub")
+    assert code == 1
+    code, out = _invoke("evidence", "render", str(path), "--public-key", f"{key}.pub")
+    assert code == 0
+    assert f"- **Signature:** Ed25519, key `{key_id}`" in out
+
+    # An unsigned export doesn't pass a check that names a trusted key.
+    unsigned = tmp_path / "unsigned.json"
+    _invoke("evidence", "export", "shop", "-o", str(unsigned), *shop)
+    code, out = _invoke("evidence", "verify", str(unsigned), "--public-key", f"{key}.pub")
+    assert code == 1
+    assert "the document is not signed, and a trusted public key was given" in out
+
+
+def test_the_signing_key_can_come_from_the_environment(shop: list[str], tmp_path: Path) -> None:
+    env = {"SENTINEL_EVIDENCE_SIGNING_KEY_PASSPHRASE": "pw"}
+    key, key_id = _keygen(tmp_path, "evidence.key", env=env)
+    assert b"ENCRYPTED" in key.read_bytes()
+    env["SENTINEL_EVIDENCE_SIGNING_KEY_FILE"] = str(key)
+    code, out = _invoke("evidence", "export", "shop", *shop, env=env)
+    assert code == 0
+    assert json.loads(out)["signature"]["key_id"] == key_id
+
+    code, out = _invoke("evidence", "public-key", env=env)
+    assert code == 0
+    assert out.startswith("-----BEGIN PUBLIC KEY-----\n")
+    assert out.endswith(f"-----END PUBLIC KEY-----\nkey id {key_id}\n")
+    assert out.replace(f"key id {key_id}\n", "") == (tmp_path / "evidence.key.pub").read_text()
+
+
+def test_signing_problems_exit_2(shop: list[str], tmp_path: Path) -> None:
+    key, _ = _keygen(tmp_path, "evidence.key")
+    code, out = _invoke("evidence", "keygen", str(key))
+    assert code == 2
+    assert "already exists; not overwriting a key" in out
+    code, out = _invoke(
+        "evidence", "export", "shop", "--signing-key", str(tmp_path / "nope"), *shop
+    )
+    assert code == 2
+    assert "can't read the signing key" in out
+    code, out = _invoke(
+        "evidence",
+        "export",
+        "shop",
+        *shop,
+        env={"SENTINEL_EVIDENCE_SIGNING_KEY_FILE": str(key) + ".pub"},
+    )
+    assert code == 2
+    assert "not a PEM private key" in out
+    code, out = _invoke("evidence", "verify", "x.json", "--public-key", str(key))
+    assert code == 2
+    assert "is not a PEM public key" in out
+    code, out = _invoke("evidence", "public-key")
+    assert code == 2
+    assert "give a KEYFILE or set SENTINEL_EVIDENCE_SIGNING_KEY_FILE" in out

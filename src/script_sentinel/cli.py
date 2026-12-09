@@ -31,6 +31,7 @@ from script_sentinel import (
     outbox,
     scanner,
     schedule,
+    signing,
     sites,
     versions,
     violations,
@@ -3003,6 +3004,39 @@ def _load_document(path: Path) -> Any:
         raise typer.Exit(code=2) from None
 
 
+def _signing_error(exc: signing.SigningError) -> typer.Exit:
+    typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+    return typer.Exit(code=2)
+
+
+def _signer(key_file: Path | None) -> signing.Signer | None:
+    """The signer from --signing-key, else from SENTINEL_EVIDENCE_SIGNING_KEY_FILE."""
+    settings = Settings()
+    try:
+        if key_file is not None:
+            return signing.Signer(signing.load_private_key(key_file, settings.signing_passphrase()))
+        return settings.make_evidence_signer()
+    except signing.SigningError as exc:
+        raise _signing_error(exc) from None
+
+
+def _trusted_keys(paths: list[Path] | None) -> list[signing.Ed25519PublicKey]:
+    try:
+        return [signing.load_public_key(path) for path in paths or []]
+    except signing.SigningError as exc:
+        raise _signing_error(exc) from None
+
+
+PublicKeys = Annotated[
+    list[Path] | None,
+    typer.Option(
+        "--public-key",
+        metavar="PEM",
+        help="A trusted Ed25519 public key (repeatable): the export must be signed by one of them.",
+    ),
+]
+
+
 def _check_counts(doc: dict[str, Any]) -> str:
     result = doc["result"]
     return f"{result['pass']} pass, {result['warn']} warn, {result['fail']} fail"
@@ -3031,14 +3065,24 @@ def evidence_export(
             "--fail-on-gaps", help=f"Exit {EXIT_EVIDENCE_GAPS} when any check fails (CI gates)."
         ),
     ] = False,
+    signing_key: Annotated[
+        Path | None,
+        typer.Option(
+            "--signing-key",
+            metavar="PEM",
+            help="Sign the export with this Ed25519 private key "
+            "(default: SENTINEL_EVIDENCE_SIGNING_KEY_FILE, if set).",
+        ),
+    ] = None,
     url: DatabaseURL = None,
 ) -> None:
     """Export a site's evidence for a period: pages, inventory, scans, findings, alerts,
-    the audit trail's head, and pass/warn/fail checks."""
+    the audit trail's head, and pass/warn/fail checks. Signed when a key is given."""
     start, end = _when(since, "--since"), _when(until, "--until")
+    signer = _signer(signing_key)
 
     async def work(session: AsyncSession) -> dict[str, Any]:
-        return await evidence.build(session, site, since=start, until=end, days=days)
+        return await evidence.build(session, site, since=start, until=end, days=days, signer=signer)
 
     doc = _run(url, work)
     if output_format is evidence.Format.JSON:
@@ -3053,6 +3097,7 @@ def evidence_export(
             f"wrote {output_format.value} evidence for {site} "
             f"({doc['period']['since'][:10]} to {doc['period']['until'][:10]}) to {output}: "
             f"{_check_counts(doc)}; digest {doc['digest']['value']}"
+            + (f"; signed by key {signer.key_id}" if signer else "")
         )
     if fail_on_gaps and evidence.has_failures(doc):
         raise typer.Exit(code=EXIT_EVIDENCE_GAPS)
@@ -3068,29 +3113,56 @@ def evidence_verify(
             help="Also check the database still holds the exported audit head, unchanged.",
         ),
     ] = False,
+    public_keys: PublicKeys = None,
     as_json: JsonOutput = False,
     url: DatabaseURL = None,
 ) -> None:
-    """Check an export's digest (and, with --against-db, the audit trail). Exits 1 on a
-    problem."""
+    """Check an export's digest and signature (and, with --against-db, the audit trail).
+    Exits 1 on a problem.
+
+    Without --public-key a signature is only checked to be intact: anyone can sign a copy
+    with a key of their own. Give the public key you trust to check who signed it.
+    """
+    trusted = _trusted_keys(public_keys)
     doc = _load_document(path)
-    problems = evidence.verify_document(doc)
+    problems = evidence.verify_document(doc, trusted)
     if not problems and against_db:
 
         async def work(session: AsyncSession) -> list[str]:
             return await evidence.verify_against(session, doc)
 
         problems = _run(url, work)
+    signature: dict[str, Any] | None = None
+    if not problems and "signature" in doc:
+        check = evidence.signature_check(doc, trusted)
+        signature = {"key_id": check.key_id, "trusted": check.trusted}
     if as_json:
-        typer.echo(json.dumps({"file": str(path), "ok": not problems, "problems": problems}))
+        typer.echo(
+            json.dumps(
+                {
+                    "file": str(path),
+                    "ok": not problems,
+                    "problems": problems,
+                    "signature": signature,
+                }
+            )
+        )
     elif problems:
         for problem in problems:
             typer.secho(f"{path}: {problem}", fg=typer.colors.RED, err=True)
     else:
+        what = "digest verified"
+        if signature is not None and signature["trusted"]:
+            what += f", signed by trusted key {signature['key_id']}"
+        elif signature is not None:
+            what += (
+                f", signature by key {signature['key_id']} intact "
+                "(give --public-key to check who signed)"
+            )
+        else:
+            what += ", not signed"
         checked = " and the database still holds its audit head" if against_db else ""
-        typer.echo(
-            f"{path}: digest verified{checked} ({doc['site']['name']}, {_check_counts(doc)})"
-        )
+        typer.echo(f"{path}: {what}{checked} ({doc['site']['name']}, {_check_counts(doc)})")
     if problems:
         raise typer.Exit(code=1)
 
@@ -3098,15 +3170,67 @@ def evidence_verify(
 @evidence_app.command("render")
 def evidence_render(
     path: Annotated[Path, typer.Argument(metavar="FILE", help="A JSON evidence export.")],
+    public_keys: PublicKeys = None,
 ) -> None:
-    """Print the Markdown report of a saved JSON export (after checking its digest)."""
+    """Print the Markdown report of a saved JSON export (after checking its digest and any
+    signature)."""
+    trusted = _trusted_keys(public_keys)
     doc = _load_document(path)
-    problems = evidence.verify_document(doc)
+    problems = evidence.verify_document(doc, trusted)
     if problems:
         for problem in problems:
             typer.secho(f"{path}: {problem}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
     typer.echo(evidence.render_markdown(doc), nl=False)
+
+
+@evidence_app.command("keygen")
+def evidence_keygen(
+    path: Annotated[
+        Path,
+        typer.Argument(
+            metavar="KEYFILE",
+            help="Where to write the private key; the public key goes to KEYFILE.pub.",
+        ),
+    ],
+) -> None:
+    """Create an Ed25519 key pair for signing exports.
+
+    The private key is written with mode 0600 (encrypted when
+    SENTINEL_EVIDENCE_SIGNING_KEY_PASSPHRASE is set) and never overwrites a file. Give the
+    .pub file to whoever verifies exports; keep the private key away from the database.
+    """
+    try:
+        key, public_path = signing.write_key_pair(path, passphrase=Settings().signing_passphrase())
+    except signing.SigningError as exc:
+        raise _signing_error(exc) from None
+    typer.echo(
+        f"wrote {path} (private) and {public_path} (public); key id "
+        f"{signing.key_id(key.public_key())}"
+    )
+
+
+@evidence_app.command("public-key")
+def evidence_public_key(
+    path: Annotated[
+        Path | None,
+        typer.Argument(
+            metavar="KEYFILE",
+            help="A private key (default: SENTINEL_EVIDENCE_SIGNING_KEY_FILE).",
+        ),
+    ] = None,
+) -> None:
+    """Print the public key (PEM) and key id of a signing key."""
+    signer = _signer(path)
+    if signer is None:
+        typer.secho(
+            "error: give a KEYFILE or set SENTINEL_EVIDENCE_SIGNING_KEY_FILE",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    typer.echo(signing.public_pem(signer.key.public_key()).decode(), nl=False)
+    typer.echo(f"key id {signer.key_id}", err=True)
 
 
 # --- API keys -------------------------------------------------------------------------------

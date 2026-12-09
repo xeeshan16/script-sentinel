@@ -32,6 +32,7 @@ _ERRORS: dict[int | str, dict[str, object]] = {404: {"model": ErrorOut}, 422: {"
 )
 async def export_evidence(
     who: Reader,
+    request: Request,
     name: str,
     session: Session,
     since: datetime | None = None,
@@ -44,9 +45,16 @@ async def export_evidence(
     Pages with their check coverage and security headers, the inventory with
     justifications and hashes, scans, findings and how they were handled, alerts, the
     audit trail's verified head, and pass/warn/fail checks. Times without a timezone are
-    UTC. Read-only.
+    UTC. Signed with Ed25519 when ``SENTINEL_EVIDENCE_SIGNING_KEY_FILE`` is set. Read-only.
     """
-    doc = await evidence.build(session, name, since=since, until=until, days=days)
+    doc = await evidence.build(
+        session,
+        name,
+        since=since,
+        until=until,
+        days=days,
+        signer=request.app.state.evidence_signer,
+    )
     stamp = doc["period"]["until"][:10]
     if format is evidence.Format.MARKDOWN:
         return PlainTextResponse(

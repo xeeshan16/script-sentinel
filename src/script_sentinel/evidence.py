@@ -27,7 +27,10 @@ The document carries a SHA-256 ``digest`` of everything else in it, and the audi
 head hash. :func:`verify_document` rechecks the digest; :func:`verify_against` checks a
 database still holds the exported head at the same position. Keeping exports somewhere the
 database's administrators can't write is what turns the tamper-evident trail into one that
-can't be quietly rebuilt (see audit.py).
+can't be quietly rebuilt (see audit.py). With a signing key, :func:`build` also adds an
+Ed25519 ``signature`` over the document and its digest (see signing.py), so someone who can
+rewrite both the database and the stored exports still can't produce an export that
+verifies against the public key an assessor holds.
 
 :func:`render_markdown` turns the JSON into a report, so the two always say the same.
 """
@@ -45,11 +48,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
 
-from script_sentinel import __version__, audit, explain
+from script_sentinel import __version__, audit, explain, signing
 from script_sentinel.authorization import describe_policy
 from script_sentinel.db.models import (
     AuthorizationEvent,
@@ -879,11 +883,29 @@ def _checks(doc: Mapping[str, Any]) -> list[Check]:
 # --- The document -------------------------------------------------------------------------
 
 
+def canonical_json(doc: Mapping[str, Any], *, without: Iterable[str]) -> bytes:
+    """The canonical UTF-8 JSON of ``doc`` without the ``without`` members."""
+    skip = set(without)
+    body = {k: v for k, v in doc.items() if k not in skip}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
 def canonical_digest(doc: Mapping[str, Any]) -> str:
-    """SHA-256 over the canonical JSON of everything in ``doc`` except its digest."""
-    body = {k: v for k, v in doc.items() if k != "digest"}
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode()).hexdigest()
+    """SHA-256 over the canonical JSON of everything in ``doc`` but its digest and
+    signature."""
+    return hashlib.sha256(canonical_json(doc, without=("digest", "signature"))).hexdigest()
+
+
+def signed_message(doc: Mapping[str, Any]) -> bytes:
+    """What a signature covers: everything but the signature, so the digest too."""
+    return canonical_json(doc, without=("signature",))
+
+
+def sign(doc: dict[str, Any], signer: signing.Signer) -> dict[str, Any]:
+    """Add (or replace) ``doc``'s signature. The digest must already be in place."""
+    doc.pop("signature", None)
+    doc["signature"] = signer.sign(signed_message(doc))
+    return doc
 
 
 NOTES = (
@@ -905,8 +927,10 @@ async def build(
     until: datetime | None = None,
     days: int = DEFAULT_DAYS,
     clock: Callable[[], datetime] = utcnow,
+    signer: signing.Signer | None = None,
 ) -> dict[str, Any]:
-    """The evidence document for one site over a period, as JSON-ready data."""
+    """The evidence document for one site over a period, as JSON-ready data, signed when
+    a ``signer`` is given."""
     now = clock()
     start, end = period(since=since, until=until, days=days, now=now)
     site = await get_site(session, site_name)
@@ -939,6 +963,8 @@ async def build(
     doc["checks"] = [c.to_dict() for c in checks]
     doc["result"] = {s.value: sum(1 for c in checks if c.status is s) for s in CheckStatus}
     doc["digest"] = {"algorithm": "sha256", "value": canonical_digest(doc)}
+    if signer is not None:
+        sign(doc, signer)
     return doc
 
 
@@ -946,8 +972,13 @@ def has_failures(doc: Mapping[str, Any]) -> bool:
     return any(c["status"] == CheckStatus.FAIL.value for c in doc.get("checks", []))
 
 
-def verify_document(doc: Any) -> list[str]:
-    """Problems with an exported document on its own: its schema and digest."""
+def verify_document(doc: Any, trusted_keys: Sequence[Ed25519PublicKey] = ()) -> list[str]:
+    """Problems with an exported document on its own: its schema, digest and signature.
+
+    A signature, when there is one, must be intact. With ``trusted_keys`` the document
+    must be signed, by one of them: anyone can strip a signature and recompute the digest,
+    or sign an edited copy with a key of their own.
+    """
     if not isinstance(doc, dict):
         return ["not an evidence document (expected a JSON object)"]
     if doc.get("schema") != SCHEMA:
@@ -957,7 +988,18 @@ def verify_document(doc: Any) -> list[str]:
         return ["the document has no sha256 digest"]
     if stated.get("value") != canonical_digest(doc):
         return ["the digest doesn't match the contents: the document was changed after export"]
-    return []
+    if "signature" not in doc:
+        if trusted_keys:
+            return ["the document is not signed, and a trusted public key was given"]
+        return []
+    return list(signature_check(doc, trusted_keys).problems)
+
+
+def signature_check(
+    doc: Mapping[str, Any], trusted_keys: Sequence[Ed25519PublicKey] = ()
+) -> signing.SignatureCheck:
+    """Check the signature of a document that has one."""
+    return signing.check(doc.get("signature"), signed_message(doc), trusted_keys)
 
 
 async def verify_against(session: AsyncSession, doc: Mapping[str, Any]) -> list[str]:
@@ -1033,6 +1075,12 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
         "- **Audit trail head at the end of the period:** "
         + (f"#{head['seq']} `{head['hash']}`" if head else "no events yet"),
         f"- **Document digest (SHA-256):** `{doc['digest']['value']}`",
+        "- **Signature:** "
+        + (
+            f"Ed25519, key `{doc['signature'].get('key_id')}`"
+            if isinstance(doc.get("signature"), Mapping)
+            else "not signed"
+        ),
         "",
     ]
     lines += [f"> {note}" for note in doc["notes"][:1]]

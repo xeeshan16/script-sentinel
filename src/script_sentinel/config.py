@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
+    from script_sentinel.signing import Signer
     from script_sentinel.violations import IngestLimits
     from script_sentinel.webhooks import DeliveryPolicy
 
@@ -290,6 +291,19 @@ class Settings(BaseSettings):
         description="Cap on the evidence sent to the model (the diff hunks are cut first).",
     )
 
+    evidence_signing_key_file: str | None = Field(
+        default=None,
+        description="An Ed25519 private key (PKCS#8 PEM, from `sentinel evidence keygen` or "
+        "`openssl genpkey -algorithm ed25519`) that signs evidence exports from the CLI and "
+        "the API. Keep it out of reach of the database's administrators; assessors verify "
+        "exports against its public key.",
+    )
+    evidence_signing_key_passphrase: SecretStr | None = Field(
+        default=None,
+        description="The passphrase of an encrypted signing key (also used by "
+        "`sentinel evidence keygen` to encrypt a new one).",
+    )
+
     @model_validator(mode="after")
     def _consistent(self) -> Settings:
         if self.csp_burst < self.csp_max_reports_per_request:
@@ -382,6 +396,23 @@ class Settings(BaseSettings):
                 max_input_chars=self.llm_max_input_chars,
             ),
         )
+
+    def signing_passphrase(self) -> bytes | None:
+        if self.evidence_signing_key_passphrase is None:
+            return None
+        return self.evidence_signing_key_passphrase.get_secret_value().encode() or None
+
+    def make_evidence_signer(self) -> Signer | None:
+        """The signer for evidence exports, or None without a key. Raises SigningError
+        when the key can't be loaded, so a misconfigured key fails at startup."""
+        if not self.evidence_signing_key_file:
+            return None
+        from pathlib import Path
+
+        from script_sentinel.signing import Signer, load_private_key
+
+        path = Path(self.evidence_signing_key_file).expanduser()
+        return Signer(load_private_key(path, self.signing_passphrase()))
 
     def fetch_limits(self) -> FetchLimits:
         from script_sentinel.fetch import FetchLimits
