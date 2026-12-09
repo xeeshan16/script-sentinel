@@ -22,7 +22,8 @@ scans on schedule and posts alerts to HMAC-signed webhooks from a transactional 
 CSP report collector deduplicates violation reports at volume (direct, buffered or through
 Kafka), and a CSP builder suggests and checks a policy built from the approved inventory.
 Evidence exports cover what a PCI DSS 6.4.3 / 11.6.1 assessment asks for, with a digest
-that can be rechecked against the hash-chained audit trail. The REST API takes API keys
+that can be rechecked against the hash-chained audit trail and an optional Ed25519
+signature from a key the database never holds. The REST API takes API keys
 with roles, and the service ships Prometheus metrics, OpenTelemetry traces, a Docker image
 and a Compose stack that CI tests end to end.
 
@@ -84,7 +85,7 @@ wrote json evidence for demo (2026-12-03 to 2026-12-04) to evidence.json: 7 pass
 $ echo $?
 7
 $ uv run sentinel evidence verify evidence.json --against-db
-evidence.json: digest verified and the database still holds its audit head (demo, 7 pass, 1 warn, 2 fail)
+evidence.json: digest verified, not signed and the database still holds its audit head (demo, 7 pass, 1 warn, 2 fail)
 ```
 
 The evidence checks point at the gaps this demo really has: the changed tag is not
@@ -124,7 +125,7 @@ alerted anyone (`warn`).
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
 | Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now | ✅ day 10 |
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
-| Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since | ✅ day 12 |
+| Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
@@ -150,8 +151,8 @@ Three loops share one PostgreSQL database:
    directly, through an in-process buffer or through Kafka. The CSP builder turns the
    approved inventory and those reports into a policy and a rollout checklist.
 
-Everything recorded feeds the evidence export, which a digest and the audit trail's head
-make checkable later.
+Everything recorded feeds the evidence export, which a digest, the audit trail's head and
+an optional Ed25519 signature make checkable later.
 
 ```mermaid
 flowchart LR
@@ -495,7 +496,9 @@ erDiagram
   removed or reordered. Someone with database write access could rebuild the whole chain,
   so the head hash is worth keeping elsewhere: every evidence export carries it, and
   `sentinel evidence verify --against-db` checks the database still holds that exact event
-  at that position.
+  at that position. Signed exports go one step further: someone who can rewrite the
+  database and the stored exports still can't produce an export that verifies against the
+  public key an assessor keeps.
 - **Scans record what was authorized at the time.** Each script observation keeps its
   status as of the end of that scan, so old scans stay accurate evidence after later
   decisions.
@@ -1619,6 +1622,7 @@ $ uv run sentinel evidence export demo --format markdown
 - **Checks:** 7 pass, 1 warn, 2 fail
 - **Audit trail head at the end of the period:** #15 `3fb86155bdb0912384d2d3a4dcc835f8e98b1e931c162ccf087228cc2bfa89d6`
 - **Document digest (SHA-256):** `85c094e594d7a1658071664a4b12ab5a5824f2d1988426d13d39412ae995c81c`
+- **Signature:** not signed
 
 > The checks point at gaps in what script-sentinel recorded for PCI DSS 6.4.3 and 11.6.1; they are not a compliance determination.
 
@@ -1653,7 +1657,7 @@ somewhere the database's administrators can't write, and check it later:
 
 ```console
 $ uv run sentinel evidence verify evidence-demo.json --against-db
-evidence-demo.json: digest verified and the database still holds its audit head (demo, 7 pass, 1 warn, 2 fail)
+evidence-demo.json: digest verified, not signed and the database still holds its audit head (demo, 7 pass, 1 warn, 2 fail)
 $ jq '.checks[3].status = "pass"' evidence-demo.json > edited.json
 $ uv run sentinel evidence verify edited.json
 edited.json: the digest doesn't match the contents: the document was changed after export
@@ -1665,7 +1669,49 @@ evidence-demo.json: the audit trail breaks at event 11: the event's contents do 
 A trail rebuilt from scratch with fresh hashes verifies on its own, but not against an
 export made before: event #15 no longer has the hash the export recorded. `sentinel
 evidence render FILE` prints the Markdown report of a saved export after checking its
-digest.
+digest (and signature, if it has one).
+
+#### Sign exports
+
+The digest and the audit head catch an edited file or a rebuilt trail, but not someone who
+can rewrite the database *and* every stored export: they rebuild the trail, export again
+and the new digest matches. A signature from a key they don't hold closes that gap.
+`sentinel evidence keygen` writes an Ed25519 key pair (the private key with mode 0600,
+encrypted when `SENTINEL_EVIDENCE_SIGNING_KEY_PASSPHRASE` is set; an
+`openssl genpkey -algorithm ed25519` key works too). Whoever runs exports keeps the private
+key; the assessor keeps the `.pub` file. Against the demo, after the vendor tag was
+compromised:
+
+```console
+$ uv run sentinel evidence keygen signing.key
+wrote signing.key (private) and signing.key.pub (public); key id 36f1bceb1a0038c01fa6b00673b5993f
+$ uv run sentinel evidence export demo --signing-key signing.key -o evidence.json
+wrote json evidence for demo (2026-09-10 to 2026-12-09) to evidence.json: 7 pass, 1 warn, 2 fail; digest 5d8ff4069493b039390fc3d1a29b2de48ede268d0a2548935877f7af5798300f; signed by key 36f1bceb1a0038c01fa6b00673b5993f
+$ uv run sentinel evidence verify evidence.json --public-key signing.key.pub --against-db
+evidence.json: digest verified, signed by trusted key 36f1bceb1a0038c01fa6b00673b5993f and the database still holds its audit head (demo, 7 pass, 1 warn, 2 fail)
+```
+
+Now forge a clean report: mark every check as passed, recompute the digest, and either
+re-sign it with another key (`forged.json`) or drop the signature (`stripped.json`). Both
+pass a check that doesn't name a key, which is why the assessor's check must:
+
+```console
+$ uv run sentinel evidence verify forged.json
+forged.json: digest verified, signature by key f7d35288d1a63e18fc87c67ba890a7bf intact (give --public-key to check who signed) (demo, 10 pass, 0 warn, 0 fail)
+$ uv run sentinel evidence verify forged.json --public-key signing.key.pub
+forged.json: signed by key f7d35288d1a63e18fc87c67ba890a7bf, which is not a trusted key (36f1bceb1a0038c01fa6b00673b5993f)
+$ uv run sentinel evidence verify stripped.json --public-key signing.key.pub
+stripped.json: the document is not signed, and a trusted public key was given
+```
+
+The signature covers the document's canonical JSON (sorted keys, no whitespace) with
+everything but the `signature` member, so the digest is signed too, and it records the
+algorithm, the public key and its id (32 hex digits of the key's SHA-256). Signing doesn't
+change the digest: the same export signed or unsigned has the same one. With
+`SENTINEL_EVIDENCE_SIGNING_KEY_FILE` set, the CLI and `GET /v1/sites/{name}/evidence` sign
+every export (the Markdown report names the key), and the API refuses to start if the key
+can't be loaded. `--public-key` can be repeated, so exports signed before a key rotation
+still verify; `sentinel evidence public-key [KEYFILE]` prints a key's public half.
 
 ### Explain a finding
 
@@ -1926,6 +1972,8 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_LLM_API_KEY` | none | Sent as a bearer token when set |
 | `SENTINEL_LLM_TIMEOUT_SECONDS` | `60` | Deadline for one explanation |
 | `SENTINEL_LLM_MAX_INPUT_CHARS` | `12000` | Cap on the evidence sent (the last diff hunks are dropped first) |
+| `SENTINEL_EVIDENCE_SIGNING_KEY_FILE` | none | An Ed25519 private key (PKCS#8 PEM) that signs evidence exports from the CLI and the API; keep it away from the database's administrators |
+| `SENTINEL_EVIDENCE_SIGNING_KEY_PASSPHRASE` | none | Passphrase of an encrypted signing key; `evidence keygen` encrypts new keys with it |
 | `SENTINEL_ACTOR` | login name | Who the CLI records in the audit trail (`--actor` overrides it) |
 
 The default URL's credentials are local-development placeholders; set your own in production.
@@ -2091,8 +2139,6 @@ knowing before you rely on it:
 
 ## What I'd do next
 
-- **Sign evidence exports** with a key the database administrators don't hold (Ed25519, or
-  Sigstore), so a rewritten database can't be passed off with a matching export.
 - **Catch cloaking:** compare the hashes of the bodies the headless browser received with
   the fetcher's, and fetch from more than one network location.
 - **Encrypt webhook secrets at rest** with an envelope key from the environment or a KMS.

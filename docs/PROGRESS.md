@@ -1447,3 +1447,52 @@ were accepted and only failed at delivery.
   so that URL is what's inventoried (the scanner's download follows the redirect anyway).
 - `<link rel=preconnect>` hints can still open a bare TCP connection, and WebRTC isn't
   blocked. Both are in the README and the threat model.
+
+## Maintenance (2026-12-09): signed evidence exports
+
+The "Sign evidence exports" item from "What I'd do next", which the day 12 log and the
+threat model listed as an open gap.
+
+**The gap.** An export's digest catches an edited file, and its audit head lets
+`evidence verify --against-db` catch a trail rebuilt since. Neither stops someone who can
+rewrite the database *and* the stored exports: they rebuild the trail, export again, and
+the new digest matches.
+
+**What changed**
+
+- New `signing.py`: Ed25519 keys (PKCS#8 PEM, optionally encrypted) and signatures, with
+  the `cryptography` package as a runtime dependency. A signature records the algorithm,
+  the raw public key and its id (32 hex digits of its SHA-256) and covers the export's
+  canonical JSON without the `signature` member, so the digest is signed too. The digest
+  itself now leaves out `signature`, so the same export has the same digest signed or not
+  and older exports verify as before.
+- `sentinel evidence keygen KEYFILE` writes the private key (mode 0600, created
+  exclusively, encrypted when `SENTINEL_EVIDENCE_SIGNING_KEY_PASSPHRASE` is set) and
+  `KEYFILE.pub`; it never overwrites either. `sentinel evidence public-key` prints a key's
+  public half. Keys from `openssl genpkey -algorithm ed25519` (plain or `-aes256`) load too.
+- `evidence export --signing-key PEM`, or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE` for the CLI
+  and `GET /v1/sites/{name}/evidence`, signs exports; the API loads the key when it
+  starts and refuses to start if it can't. The Markdown report names the signing key (or
+  says "not signed").
+- `evidence verify` and `evidence render` check a signature whenever there is one. With
+  `--public-key` (repeatable, for rotation) the export must be signed by one of those keys,
+  matched on the whole key rather than the id: unsigned copies and copies signed by any
+  other key fail. Without it, a signature is only reported as intact, and the output says
+  to give `--public-key`. `--json` output gains a `signature` member.
+- CI's evidence smoke step signs an export, verifies it against the public key and the
+  database, checks that a forged copy (re-digested and re-signed with another key) and a
+  stripped copy pass without a key but fail with it, and verifies a signed API export.
+
+**Checks**
+
+- Against the local demo (SQLite, the fixture shop after the vendor compromise): the
+  keygen → signed export → verify flow, the forged and stripped copies, and a signed API
+  export; the README's console blocks are that run's output. An `openssl genpkey` key
+  (plain and encrypted) signs and verifies the same way.
+
+**Known limitations**
+
+- A key on the API host is only as safe as that host; sign from a separate job when the
+  API's operators are among those you guard against.
+- No trusted timestamps or transparency log: a stolen key can sign back-dated exports.
+  Both are in the threat model.
