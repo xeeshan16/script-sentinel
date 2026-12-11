@@ -21,7 +21,7 @@ the service runs on, and the systems that receive its webhooks.
 | --- | --- |
 | Inventory, decisions and the audit trail | They are the evidence for PCI DSS 6.4.3 and 11.6.1. Someone who can change them silently can hide a skimmer or fake compliance. |
 | The alert path (findings, outbox, webhooks) | An attacker who can stop alerts buys time on the payment page. |
-| Secrets | API keys, webhook signing secrets, the evidence signing key, the database password, an optional LLM API key. |
+| Secrets | API keys, webhook signing secrets and URLs (a Slack webhook URL is itself a credential), the webhook keyring, the evidence signing key, the database password, an optional LLM API key. |
 | The network the service runs in | The scanner makes requests chosen partly by page content: a way in to metadata services and internal hosts, if unchecked. |
 | Personal data in CSP reports | Report URLs can carry order numbers, e-mail addresses and session tokens. |
 | Availability | Of the collector (public by necessity), the database and the worker. |
@@ -123,7 +123,8 @@ page HTML, script bodies, webhook responses and model output.
 | Writing someone else's name into the audit trail | The actor is the key's name; naming anyone else is a `422` | With `SENTINEL_AUTH_MODE=off` requests name their actor; the server warns when it starts that way |
 | Editing history in the database | The audit trail is hash-chained per site, and `audit verify` finds the first edited, removed or reordered event; evidence exports carry the head hash, and `evidence verify --against-db` finds a trail that was rebuilt or cut short since; exports can be signed with an Ed25519 key that never touches the database, and `evidence verify --public-key` refuses unsigned copies and copies signed by any other key | Unsigned exports can still be rebuilt by someone who can rewrite the database and every stored export. A signing key on the API host is only as safe as that host: whoever controls it can sign a rebuilt export, so sign from a separate machine or job when the API's operators are among those you guard against. There is no timestamping or transparency log, so a stolen key can sign back-dated exports; rotate it and have assessors note which key ids they accept |
 | Stopping alerts | Alerts are written in the scan's own transaction and delivered at least once with leases and fencing; failed scans alert after a streak, and schedules show 11.6.1 overdue sites | An attacker with database access can delete outbox rows. Watch the worker's metrics and `/v1/schedules` from outside |
-| Webhook forgery | Standard Webhooks HMAC-SHA256 signatures with a timestamp and a stable `webhook-id` for deduplication; secrets are shown once and can be rotated | Secrets are stored in plain text in the database (HMAC needs the key); encrypting them at rest is on the next steps list |
+| Webhook forgery | Standard Webhooks HMAC-SHA256 signatures with a timestamp and a stable `webhook-id` for deduplication; secrets are shown once and can be rotated | See the next row for how the secrets are stored |
+| Reading webhook credentials from a copy of the database | With `SENTINEL_WEBHOOK_KEYS`, URLs and secrets are stored AES-256-GCM encrypted with a key that is never in the database; each value is bound to its webhook and field, so a sealed URL copied into another row doesn't open (it can't be used to redirect alerts); keys rotate by id (`webhooks reseal`, `--check` exits 8 while anything is plaintext or under an old key); a missing key retries the delivery with the reason and never sends unsigned | Off unless the keyring is set, and rows written before it stay plaintext until `reseal`. Whoever holds both the database and the keyring (the API and worker hosts) can read them. Someone who can write the database can still delete a webhook or put back an older sealed value of the same row and field (the value is bound to the row, not to a version). No KMS yet: the keyring lives in the environment or a file |
 
 ### Leaking through observability
 
@@ -146,6 +147,8 @@ Evidence exports never include webhook URLs or secrets.
   administrators can't write, and sign them (`sentinel evidence keygen`,
   `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`) with a key those administrators can't read. Hand
   assessors the public key separately, and have them verify with `--public-key`.
+- Set `SENTINEL_WEBHOOK_KEYS` (or `SENTINEL_WEBHOOK_KEYS_FILE` from a secret store), run
+  `sentinel webhooks reseal`, and keep the keyring out of database backups.
 - If you render pages, run the worker on a network that can't reach internal services, and
   keep the browser updated.
 - Treat findings as the start of an investigation. Pair the sentinel with an enforced CSP

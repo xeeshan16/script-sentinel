@@ -1496,3 +1496,79 @@ the new digest matches.
   API's operators are among those you guard against.
 - No trusted timestamps or transparency log: a stolen key can sign back-dated exports.
   Both are in the threat model.
+
+## Maintenance (2026-12-11): webhook URLs and secrets encrypted at rest
+
+From "What I'd do next": encrypt webhook secrets at rest. A signing secret is an HMAC key,
+so unlike an API key it can't be stored as a hash; the worker needs the key itself. The
+URL needed the same treatment, because a Slack incoming webhook URL is a credential on its
+own. Until now both sat in the `webhooks` table as given, so a backup, a replica or
+read-only database access handed them over.
+
+**What changed**
+
+- New `sealing.py`: a keyring of AES-256-GCM keys (`ID=BASE64`, 32 bytes each). The first
+  key seals; the others only open, for rotation. A sealed value is
+  `sealed:v1:<key id>:<base64url(nonce ‖ ciphertext ‖ tag)>` with a random 96-bit nonce,
+  and its authenticated data names the row and field (`webhook/<id>/url`), so a value
+  copied into another webhook or field doesn't open. Plaintext values (rows written
+  before a keyring) are returned as is. Error messages name key ids, never key material:
+  a keyring entry missing its id would otherwise have echoed the key itself, which a test
+  caught on the first run.
+- Settings `SENTINEL_WEBHOOK_KEYS` and `SENTINEL_WEBHOOK_KEYS_FILE` (not both; empty counts
+  as unset, so Compose can pass `${SENTINEL_WEBHOOK_KEYS:-}` through). They're parsed when
+  the API, the worker or a CLI command starts, not in the settings validator, because
+  pydantic's validation errors print the input and would have shown the keys.
+- `webhooks.py`: create, update and rotate seal with the keyring; `credentials()` opens a
+  webhook's URL and secret; `StoredCredentials` says how they're stored and, if they can't
+  be opened, why. The dispatcher opens them when it claims a delivery. If it can't (no
+  keyring, or the key was removed), nothing is sent: the attempt is recorded as a
+  retryable failure with the reason, so it goes out once the keyring is back and fails
+  for good after `max_attempts` like any other failure.
+- `sentinel webhooks keygen [--key-id]` prints a keyring entry. `sentinel webhooks reseal`
+  seals plaintext rows and moves rows under an older key to the first one (`rewrapped`);
+  `--dry-run` reports, `--check` exits 8 while anything isn't stored as wanted, and
+  `--plaintext` decrypts everything. Rows it can't open are reported and left alone
+  (exit 1). It locks the rows it reads, so it can't race a rotate.
+- `webhooks list`/`add`/`update`, `GET /v1/webhooks` and the create, update and rotate
+  responses show `encrypted`, `key_ids` and `credentials_error`. A webhook whose
+  credentials can't be opened is still listed, with `url: null`.
+- Migration 0012 makes `webhooks.url` and `webhooks.secret` TEXT (a sealed value is longer
+  than the plaintext). Its downgrade leaves them TEXT and logs a warning when rows are
+  still sealed, pointing at `reseal --plaintext`. My first version refused to downgrade
+  instead, but that also blocked `db downgrade base`, which drops the table anyway (the
+  test fixtures and CI's smoke steps do exactly that).
+- Compose passes `SENTINEL_WEBHOOK_KEYS` through. The e2e script generates a throwaway key,
+  checks the API's `encrypted`/`key_ids`, and reads the row from PostgreSQL to check it
+  holds only `sealed:v1:e2e:` values with neither the URL nor the secret in it; the
+  signed alert still has to arrive. CI's worker smoke step adds a webhook before the
+  keyring, expects `reseal --check` to exit 8, reseals, then runs a worker without the key
+  (retried with the reason, nothing sent) and one with it (delivered and verified).
+- README: a new "Encrypt webhook URLs and secrets at rest" section with real output,
+  two settings, the API table and the limitation line. Threat model: the secrets asset,
+  a new row for reading credentials from a database copy, and a hardening step. The item
+  is replaced in "What I'd do next" by what is left of it: a KMS for the keyring.
+
+**Checks**
+
+- Locally on SQLite + PostgreSQL 16: 1,373 passed, 12 skipped (the headless-browser and
+  one SQLite-only skip; this sandbox's Chromium build doesn't match Playwright's, and
+  rendering is untouched). The new and changed modules have 100% line and branch
+  coverage; ruff, ruff format, strict mypy and `uv build` are clean.
+- Ran against PostgreSQL by hand: keygen → add (encrypted) next to a plaintext webhook →
+  `reseal --check` exit 8 → reseal → `psql` shows only ciphertext. Then a worker without
+  the keyring (retried, reason recorded), with it (the example receiver verified the
+  signature), a rotation to a second key (`rewrapped`), the old key dropped and another
+  verified delivery. The README's console block is that run's output.
+- CI's changed smoke step ran locally against PostgreSQL. Docker isn't available here, so
+  the e2e change runs for the first time in CI.
+
+**Known limitations**
+
+- Off unless a keyring is set; rows written before it stay plaintext until `reseal`.
+- The API and worker hosts hold both the database and the keyring, so this protects copies
+  of the database, not a compromised host.
+- A value is bound to its row and field, not to a version: someone who can write the
+  database can put back an older sealed URL of the same webhook.
+- No KMS yet (Vault Transit or a cloud KMS wrapping a data key); that's the item left in
+  "What I'd do next".

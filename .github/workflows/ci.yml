@@ -392,8 +392,20 @@ jobs:
           .venv/bin/sentinel db upgrade
           .venv/bin/sentinel sites add demo --origin http://127.0.0.1:8000
           .venv/bin/sentinel pages add demo http://127.0.0.1:8000/index.html
+          # A webhook added before the keyring is stored in plaintext; reseal encrypts it.
+          .venv/bin/sentinel webhooks add old http://127.0.0.1:9101/hooks --event scan.failed
+          SENTINEL_WEBHOOK_KEYS="$(.venv/bin/sentinel webhooks keygen --key-id ci)"
+          export SENTINEL_WEBHOOK_KEYS
+          set +e
+          .venv/bin/sentinel webhooks reseal --check
+          test $? -eq 8
+          set -e
+          .venv/bin/sentinel webhooks reseal --json | jq -e '.counts.sealed == 2'
           secret=$(.venv/bin/sentinel webhooks add ops http://127.0.0.1:9100/hooks \
             --min-severity low --json | jq -r .secret)
+          .venv/bin/sentinel webhooks list --json \
+            | jq -e 'all(.[]; .encrypted and .key_ids == ["ci"] and .credentials_error == null)'
+          .venv/bin/sentinel webhooks reseal --check
           # A receiver that checks every signature and answers 503 to the first request.
           alerts=$(mktemp)
           .venv/bin/python examples/webhook_receiver.py --port 9100 --secret "$secret" \
@@ -427,6 +439,14 @@ jobs:
             "$alerts"
           .venv/bin/sentinel webhooks deliveries ops --json \
             | jq -e '.[0].status == "delivered" and .[0].attempts == 2'
+          # Without the key the worker can't open the credentials: it retries, never sends.
+          .venv/bin/sentinel webhooks test ops
+          SENTINEL_WEBHOOK_KEYS= .venv/bin/sentinel worker --once --json \
+            | jq -e '.deliveries.retrying == 1 and (.deliveries.errors[0] | contains("no keyring"))'
+          test "$(jq -s length "$alerts")" = 2
+          sleep 2
+          .venv/bin/sentinel worker --once --json | jq -e '.deliveries.delivered == 1'
+          jq -s -e 'length == 3 and .[2].verified and .[2].payload.type == "webhook.test"' "$alerts"
           .venv/bin/sentinel alerts list --site demo --json \
             | jq -e '.[0].kind == "findings.raised" and .[0].deliveries == 1'
           # Two workers race for one due site: advisory locks let exactly one scan it.

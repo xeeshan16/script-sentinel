@@ -32,6 +32,9 @@ x-sentinel: &sentinel
     # (metadata services, other containers); list exceptions as CIDRs.
     SENTINEL_BLOCK_PRIVATE_ADDRESSES: ${SENTINEL_BLOCK_PRIVATE_ADDRESSES:-true}
     SENTINEL_PRIVATE_ADDRESS_ALLOWLIST: ${SENTINEL_PRIVATE_ADDRESS_ALLOWLIST:-}
+    # Encrypts webhook URLs and secrets at rest: ID=BASE64 entries from
+    # `sentinel webhooks keygen`, newest first. Empty stores them as given.
+    SENTINEL_WEBHOOK_KEYS: ${SENTINEL_WEBHOOK_KEYS:-}
 
 services:
   postgres:

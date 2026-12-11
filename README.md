@@ -123,7 +123,7 @@ alerted anyone (`warn`).
 | CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report, CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
-| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now | ✅ day 10 |
+| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal` | ✅ day 10, encryption at rest in maintenance |
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
@@ -1516,6 +1516,65 @@ including `scan run` and the API, moves the schedule on. Also: `schedule pause|r
 `webhooks update --disable` (pending deliveries wait), `webhooks test`, `webhooks
 rotate-secret` and `webhooks retry DELIVERY_ID`.
 
+#### Encrypt webhook URLs and secrets at rest
+
+A signing secret is an HMAC key, so unlike an API key it can't be stored as a hash: the
+worker needs the key itself. A Slack incoming webhook URL is a credential too. With a
+keyring, both are stored encrypted, so a database backup, a replica or read-only database
+access no longer gives them away:
+
+```console
+$ export SENTINEL_WEBHOOK_KEYS=$(uv run sentinel webhooks keygen --key-id k2026a)
+$ uv run sentinel webhooks add ops http://127.0.0.1:9100/hooks --min-severity info
+ops                  enabled  json  >= info     (all sites)  http://127.0.0.1:9100/hooks
+    events: findings.raised, scan.failed, scan.recovered  secret: whsec_3hIf…  stored: encrypted (k2026a)
+secret (store it now; it is not shown again): whsec_…
+$ uv run sentinel webhooks list
+legacy               enabled  json  >= info     (all sites)  http://127.0.0.1:9100/hooks
+    events: findings.raised, scan.failed, scan.recovered  secret: whsec_tqw0…  stored: plaintext
+ops                  enabled  json  >= info     (all sites)  http://127.0.0.1:9100/hooks
+    events: findings.raised, scan.failed, scan.recovered  secret: whsec_3hIf…  stored: encrypted (k2026a)
+$ uv run sentinel webhooks reseal --check; echo "exit $?"
+legacy               url    plaintext -> k2026a  sealed
+legacy               secret plaintext -> k2026a  sealed
+ops                  url    k2026a -> k2026a  current
+ops                  secret k2026a -> k2026a  current
+2 sealed, 0 rewrapped, 0 decrypted, 2 current, 0 unreadable (nothing written)
+exit 8
+$ uv run sentinel webhooks reseal
+…
+2 sealed, 0 rewrapped, 0 decrypted, 2 current, 0 unreadable
+$ psql -At -c "SELECT name, left(url, 40) || '…', left(secret, 30) || '…' FROM webhooks ORDER BY name"
+legacy|sealed:v1:k2026a:BTw92CV8D-ip2T1hwunx4dK…|sealed:v1:k2026a:CE46ykAL4K8Sf…
+ops|sealed:v1:k2026a:U6qdZLIJNoJtBSTYBZ9BZNe…|sealed:v1:k2026a:EgTr19qePvFW9…
+```
+
+- **The format** is `sealed:v1:<key id>:<base64url(nonce ‖ ciphertext ‖ tag)>`: AES-256-GCM
+  with a random 96-bit nonce per value. The authenticated data names the row and field
+  (`webhook/<id>/url`), so someone who can write the database but has no key can't copy
+  one webhook's sealed URL into another to redirect its alerts; it just won't open.
+- **The keyring** is `ID=BASE64` entries, comma- or newline-separated, in
+  `SENTINEL_WEBHOOK_KEYS` or a file named by `SENTINEL_WEBHOOK_KEYS_FILE` (a Docker or
+  Kubernetes secret). The first key encrypts; the rest only decrypt. The API, the worker and
+  the CLI all need it, and a malformed keyring stops them at startup with a message that
+  never echoes key material.
+- **Rotating a key:** put a new key first (`SENTINEL_WEBHOOK_KEYS=new=…,old=…`), restart, run
+  `webhooks reseal` (it reports `rewrapped`), then drop the old key. `reseal --check` exits
+  8 while anything is still plaintext or under an older key, for a CI or compliance check.
+- **If a key goes missing,** nothing is sent unsigned or to a guessed URL. The delivery is
+  retried with the reason recorded (`cannot open the credentials of webhook ops: sealed
+  with key 'k2026a', but no keyring is configured …`), so it goes out once the keyring is
+  back, and fails for good after `SENTINEL_WEBHOOK_MAX_ATTEMPTS` like any other failure.
+  `webhooks list` and `GET /v1/webhooks` still list the webhook, with `url: null` and the
+  reason in `credentials_error`.
+- **Without a keyring** values are stored as given, as before; rows written then keep
+  working after a keyring is added, and `reseal` encrypts them. `reseal --plaintext`
+  decrypts everything, which you need before downgrading below migration 0012.
+
+This protects copies of the database. A process that holds both the database and the
+keyring can still read the credentials, so keep the keyring out of database backups and
+away from people who only administer the database.
+
 ### Render pages to see what loads at runtime
 
 Static parsing sees the HTML as served. The fixture shop's support page has three scripts
@@ -1894,7 +1953,7 @@ short; the JSON was piped through `jq`.)
 | `GET` | `/v1/sites/{name}/schedule` | One site's schedule |
 | `POST` | `/v1/sites/{name}/schedule/pause` \| `resume` \| `run-now` | Stop or resume scheduled scans, or make the site due on the worker's next poll |
 | `POST` | `/v1/webhooks` | Register a webhook (`name`, `url`, optional `site`, `events`, `min_severity`, `format`); `201` with the secret, shown only here |
-| `GET` | `/v1/webhooks` | Webhooks, with a secret hint only |
+| `GET` | `/v1/webhooks` | Webhooks, with a secret hint only, whether their URL and secret are stored `encrypted` and with which `key_ids`, and a `credentials_error` when they can't be opened |
 | `GET`, `PATCH`, `DELETE` | `/v1/webhooks/{name}` | One webhook; change `url`, `events`, `min_severity`, `format`, `enabled`; remove it with its deliveries |
 | `POST` | `/v1/webhooks/{name}/rotate-secret` | A new secret, returned once |
 | `POST` | `/v1/webhooks/{name}/test` | Queue a `webhook.test` message for this webhook alone (`202`) |
@@ -1960,6 +2019,8 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_WEBHOOK_MAX_ATTEMPTS` | `8` | Attempts before a delivery is marked failed |
 | `SENTINEL_WEBHOOK_RETRY_BASE_SECONDS` | `30` | First wait after a failed delivery; doubles per attempt (or the endpoint's `Retry-After`, if longer) |
 | `SENTINEL_WEBHOOK_RETRY_MAX_SECONDS` | `3600` | Longest wait between deliveries |
+| `SENTINEL_WEBHOOK_KEYS` | none | Keys that encrypt webhook URLs and secrets at rest: `ID=BASE64` entries (32 random bytes each, from `sentinel webhooks keygen`), comma- or newline-separated; the first encrypts, the rest only decrypt (rotation) |
+| `SENTINEL_WEBHOOK_KEYS_FILE` | none | A file with the same entries, one per line (a Docker or Kubernetes secret); not together with `SENTINEL_WEBHOOK_KEYS` |
 | `SENTINEL_RENDERER` | `off` | `off` or `playwright`: how sites with `render_pages` load their pages in a browser. Off, they keep the static inventory and the snapshot says rendering was unavailable |
 | `SENTINEL_RENDER_TIMEOUT_SECONDS` | `20` | Deadline for a rendered page's load event |
 | `SENTINEL_RENDER_SETTLE_SECONDS` | `2` | After the load event, how long to wait at most for the network to go quiet |
@@ -2080,7 +2141,8 @@ src/script_sentinel/
   outbox.py         alerts written in the transaction that caused them, fanned out to
                     subscribed webhooks
   webhooks.py       webhook registry, Standard Webhooks signatures, JSON and Slack
-                    rendering, the dispatcher (claims, leases, retries)
+                    rendering, the dispatcher (claims, leases, retries), reseal
+  sealing.py        the keyring and AES-256-GCM sealing of credentials at rest
   worker.py         the worker loop: due scans, then due deliveries
   render.py         the renderer interface, the Playwright renderer (isolated-world
                     recorder, CDP initiators), the fake, and merging into the inventory
@@ -2129,7 +2191,8 @@ knowing before you rely on it:
   event handlers and code that waits for user interaction are outside the inventory.
 - **Database write access is powerful.** The hash-chained trail and the head hash in each
   export catch edits after the fact, but someone who can rewrite the database and every
-  stored export can rewrite history. Webhook secrets are stored in plain text.
+  stored export can rewrite history. Webhook URLs and secrets are encrypted only when
+  `SENTINEL_WEBHOOK_KEYS` is set, and a host that holds the keyring can still read them.
 - **Keys are bearer tokens** with roles but no per-site scope, and failed attempts are
   counted, not rate-limited. The CSP rate limit is per API process.
 - **The address guard is opt-in outside Compose.** With it on, the headless browser's HTTP
@@ -2141,7 +2204,8 @@ knowing before you rely on it:
 
 - **Catch cloaking:** compare the hashes of the bodies the headless browser received with
   the fetcher's, and fetch from more than one network location.
-- **Encrypt webhook secrets at rest** with an envelope key from the environment or a KMS.
+- **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
+  instead of keeping the keyring in the environment.
 - **Scope keys to sites** and rate-limit failed authentication; add OIDC for people.
 - **A shared rate limit** for the CSP collector (PostgreSQL or Redis), so replicas share one
   budget.

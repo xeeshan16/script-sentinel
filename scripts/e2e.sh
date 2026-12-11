@@ -5,8 +5,9 @@
 #   scripts/e2e.sh            # needs Docker with Compose v2, curl and jq
 #
 # 1. Keys: a request without one gets 401, a reader that tries to write gets 403.
-# 2. An admin key registers the shop, its page and a webhook; the worker takes the
-#    baseline scan on its own, and an approval is recorded with the key's name as actor.
+# 2. An admin key registers the shop, its page and a webhook (whose URL and secret are
+#    stored encrypted); the worker takes the baseline scan on its own, and an approval is
+#    recorded with the key's name as actor.
 # 3. The vendor's analytics tag is "compromised" on disk; an operator key asks for a scan
 #    now, and the receiver must get a verified findings.raised alert naming the tag.
 # 4. Prometheus metrics on the API and the worker, and traces in Jaeger, show it happened.
@@ -18,6 +19,9 @@ api=http://127.0.0.1:8080
 tag=examples/fixture-cdn/analytics/v2/tag.js
 
 export SENTINEL_OTEL_EXPORTER=otlp
+# A throwaway key for this run: the API seals webhook credentials, the worker opens them.
+SENTINEL_WEBHOOK_KEYS="e2e=$(openssl rand -base64 32)"
+export SENTINEL_WEBHOOK_KEYS
 E2E_OUT=$(mktemp -d)
 export E2E_OUT
 chmod 777 "$E2E_OUT"
@@ -77,8 +81,15 @@ echo "--- 2. register, baseline, approve"
 as "$admin" -f -X POST "$api/v1/sites" \
   -d '{"name": "demo", "allowed_origins": ["http://shop:8000"]}' >/dev/null
 as "$admin" -f -X POST "$api/v1/sites/demo/pages" -d '{"url": "http://shop:8000/index.html"}' >/dev/null
-secret=$(as "$admin" -f -X POST "$api/v1/webhooks" \
-  -d '{"name": "ops", "url": "http://receiver:9100/hooks", "min_severity": "low"}' | jq -r .secret)
+created=$(as "$admin" -f -X POST "$api/v1/webhooks" \
+  -d '{"name": "ops", "url": "http://receiver:9100/hooks", "min_severity": "low"}')
+jq -e '.encrypted and .key_ids == ["e2e"] and .url == "http://receiver:9100/hooks"' <<< "$created"
+secret=$(jq -r .secret <<< "$created")
+# The database holds only ciphertext: neither the URL nor the secret appears in the row.
+row=$("${compose[@]}" exec -T postgres psql -U sentinel -d sentinel -Atc \
+  "SELECT url || ' ' || secret FROM webhooks WHERE name = 'ops'" | tr -d '\r')
+[[ "$row" == "sealed:v1:e2e:"*" sealed:v1:e2e:"* ]]
+if grep -qF -e receiver -e "$secret" <<< "$row"; then exit 1; fi
 WEBHOOK_SECRET=$secret "${compose[@]}" --profile receiver up -d receiver
 
 # A new site is due at once: the worker (polling every second here) takes the baseline.
