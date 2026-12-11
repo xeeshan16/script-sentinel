@@ -890,12 +890,23 @@ class WebhookOut(BaseModel):
     id: uuid.UUID
     name: str
     site: str | None
-    url: str
+    url: str | None = Field(
+        description="Null when the stored URL can't be opened (see credentials_error)."
+    )
     events: list[str]
     min_severity: Severity
     format: WebhookFormat
     enabled: bool
-    secret_hint: str
+    secret_hint: str | None
+    encrypted: bool = Field(
+        description="Whether the URL and secret are stored encrypted (SENTINEL_WEBHOOK_KEYS)."
+    )
+    key_ids: list[str] = Field(description="The keys they are encrypted with.")
+    credentials_error: str | None = Field(
+        default=None,
+        description="Why the stored URL and secret can't be opened, e.g. a missing key; "
+        "deliveries to this webhook fail with the same reason until it is fixed.",
+    )
     created_at: datetime
     updated_at: datetime
 

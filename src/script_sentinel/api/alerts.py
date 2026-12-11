@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Query, Request, Response, status
 
 from script_sentinel import outbox, schedule, sites, webhooks
 from script_sentinel.api.auth import Admin, Operator, Reader
@@ -32,6 +32,7 @@ from script_sentinel.api.schemas import (
 )
 from script_sentinel.api.sites import AppSettings, Session
 from script_sentinel.db.models import DeliveryStatus, EventKind, Severity, Webhook, WebhookFormat
+from script_sentinel.sealing import Keyring
 
 router = APIRouter(tags=["alerts"])
 
@@ -74,25 +75,40 @@ async def run_schedule_now(who: Operator, name: str, session: Session) -> Schedu
     return _schedule(await schedule.run_now(session, name))
 
 
-def _webhook(hook: Webhook, names: dict[uuid.UUID, str]) -> WebhookOut:
+def _keyring(request: Request) -> Keyring | None:
+    keyring: Keyring | None = request.app.state.webhook_keyring
+    return keyring
+
+
+def _webhook(hook: Webhook, names: dict[uuid.UUID, str], keyring: Keyring | None) -> WebhookOut:
+    stored = webhooks.StoredCredentials.of(hook, keyring)
     return WebhookOut(
         id=hook.id,
         name=hook.name,
         site=names.get(hook.site_id) if hook.site_id else None,
-        url=hook.url,
+        url=stored.url,
         events=hook.events,
         min_severity=hook.min_severity,
         format=hook.format,
         enabled=hook.enabled,
-        secret_hint=webhooks.secret_hint(hook.secret),
+        secret_hint=stored.secret_hint,
+        encrypted=stored.encrypted,
+        key_ids=stored.key_ids,
+        credentials_error=stored.error,
         created_at=hook.created_at,
         updated_at=hook.updated_at,
     )
 
 
+def _created(hook: Webhook, names: dict[uuid.UUID, str], keyring: Keyring | None) -> WebhookCreated:
+    # Just written with this keyring, so it opens.
+    secret = webhooks.credentials(hook, keyring).secret
+    return WebhookCreated(**_webhook(hook, names, keyring).model_dump(), secret=secret)
+
+
 @router.post("/v1/webhooks", status_code=status.HTTP_201_CREATED, responses=_ERRORS)
 async def create_webhook(
-    who: Admin, body: WebhookCreate, session: Session, settings: AppSettings
+    who: Admin, body: WebhookCreate, session: Session, settings: AppSettings, request: Request
 ) -> WebhookCreated:
     """Register a webhook. The response carries its secret; it is not shown again.
 
@@ -108,27 +124,34 @@ async def create_webhook(
         min_severity=body.min_severity or Severity.MEDIUM,
         fmt=body.format or WebhookFormat.JSON,
         address_guard=settings.address_guard(),
+        keyring=_keyring(request),
     )
-    names = await webhooks.site_names(session, [hook])
-    return WebhookCreated(**_webhook(hook, names).model_dump(), secret=hook.secret)
+    return _created(hook, await webhooks.site_names(session, [hook]), _keyring(request))
 
 
 @router.get("/v1/webhooks")
-async def list_webhooks(who: Admin, session: Session) -> WebhookList:
+async def list_webhooks(who: Admin, session: Session, request: Request) -> WebhookList:
+    """Every webhook. A URL or secret that can't be opened (a key missing from
+    SENTINEL_WEBHOOK_KEYS) shows as null, with the reason in ``credentials_error``."""
     hooks = await webhooks.list_webhooks(session)
     names = await webhooks.site_names(session, hooks)
-    return WebhookList(webhooks=[_webhook(h, names) for h in hooks])
+    return WebhookList(webhooks=[_webhook(h, names, _keyring(request)) for h in hooks])
 
 
 @router.get("/v1/webhooks/{name}", responses=_ERRORS)
-async def get_webhook(who: Admin, name: str, session: Session) -> WebhookOut:
+async def get_webhook(who: Admin, name: str, session: Session, request: Request) -> WebhookOut:
     hook = await webhooks.get_webhook(session, name)
-    return _webhook(hook, await webhooks.site_names(session, [hook]))
+    return _webhook(hook, await webhooks.site_names(session, [hook]), _keyring(request))
 
 
 @router.patch("/v1/webhooks/{name}", responses=_ERRORS)
 async def update_webhook(
-    who: Admin, name: str, body: WebhookUpdate, session: Session, settings: AppSettings
+    who: Admin,
+    name: str,
+    body: WebhookUpdate,
+    session: Session,
+    settings: AppSettings,
+    request: Request,
 ) -> WebhookOut:
     """Change a webhook. A disabled webhook keeps its pending deliveries for later. A new
     URL is checked like one being registered."""
@@ -141,16 +164,18 @@ async def update_webhook(
         fmt=body.format,
         enabled=body.enabled,
         address_guard=settings.address_guard(),
+        keyring=_keyring(request),
     )
-    return _webhook(hook, await webhooks.site_names(session, [hook]))
+    return _webhook(hook, await webhooks.site_names(session, [hook]), _keyring(request))
 
 
 @router.post("/v1/webhooks/{name}/rotate-secret", responses=_ERRORS)
-async def rotate_secret(who: Admin, name: str, session: Session) -> WebhookCreated:
+async def rotate_secret(
+    who: Admin, name: str, session: Session, request: Request
+) -> WebhookCreated:
     """Replace the secret; the response carries the new one, which is not shown again."""
-    hook = await webhooks.rotate_secret(session, name)
-    names = await webhooks.site_names(session, [hook])
-    return WebhookCreated(**_webhook(hook, names).model_dump(), secret=hook.secret)
+    hook = await webhooks.rotate_secret(session, name, keyring=_keyring(request))
+    return _created(hook, await webhooks.site_names(session, [hook]), _keyring(request))
 
 
 @router.delete("/v1/webhooks/{name}", status_code=status.HTTP_204_NO_CONTENT, responses=_ERRORS)

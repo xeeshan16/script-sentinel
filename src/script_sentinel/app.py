@@ -87,6 +87,8 @@ def create_app(
         explainer = settings.make_explainer()
     # Loaded now, so a missing or unreadable key stops the API from starting.
     evidence_signer = settings.make_evidence_signer()
+    # Likewise for the keys that seal webhook URLs and secrets.
+    webhook_keyring = settings.webhook_keyring()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -130,6 +132,7 @@ def create_app(
     # One explainer (one HTTP client, for an LLM) shared by the app's requests.
     app.state.explainer = explainer
     app.state.evidence_signer = evidence_signer
+    app.state.webhook_keyring = webhook_keyring
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
 
     @app.exception_handler(SiteError)

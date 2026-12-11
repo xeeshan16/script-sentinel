@@ -82,6 +82,7 @@ from script_sentinel.diff import render as render_diff
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.headers import describe as describe_headers
 from script_sentinel.ingest import ConsumeStats, ReportConsumer, Subscriber
+from script_sentinel.sealing import Keyring, KeyringError
 from script_sentinel.worker import TickStats, build_worker
 
 app = typer.Typer(
@@ -198,6 +199,7 @@ def serve(
     from script_sentinel.telemetry import configure_tracing
 
     settings = Settings()
+    _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
     provider = configure_tracing(settings)
     if settings.auth_mode == "off":
         typer.secho(
@@ -2475,10 +2477,26 @@ schedule_app = typer.Typer(
 )
 app.add_typer(schedule_app, name="schedule")
 webhooks_app = typer.Typer(
-    help="Register HMAC-signed webhooks (JSON or Slack-compatible) and follow their deliveries.",
+    help="Register HMAC-signed webhooks (JSON or Slack-compatible), follow their deliveries, "
+    "and encrypt their URLs and secrets at rest.",
     no_args_is_help=True,
 )
 app.add_typer(webhooks_app, name="webhooks")
+
+# `sentinel webhooks reseal --check` exits with this when a URL or secret isn't stored the
+# way the keyring says it should be.
+EXIT_NOT_SEALED = 8
+
+
+def _webhook_keyring(settings: Settings | None = None) -> Keyring | None:
+    """The configured keyring; a configuration error exits 2 with the reason."""
+    try:
+        return (settings or Settings()).webhook_keyring()
+    except KeyringError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+
+
 alerts_app = typer.Typer(help="List the alerts the outbox raised.", no_args_is_help=True)
 app.add_typer(alerts_app, name="alerts")
 
@@ -2573,31 +2591,43 @@ def schedule_run_now(site: str, as_json: JsonOutput = False, url: DatabaseURL = 
     _schedule_change(url, as_json, lambda s: schedule.run_now(s, site))
 
 
-def _webhook_json(hook: Webhook, site_name: str | None, *, secret: bool = False) -> dict[str, Any]:
+def _webhook_json(
+    hook: Webhook, site_name: str | None, keyring: Keyring | None, *, secret: bool = False
+) -> dict[str, Any]:
+    stored = webhooks.StoredCredentials.of(hook, keyring)
     out: dict[str, Any] = {
         "id": str(hook.id),
         "name": hook.name,
         "site": site_name,
-        "url": hook.url,
+        "url": stored.url,
         "events": list(hook.events),
         "min_severity": hook.min_severity.value,
         "format": hook.format.value,
         "enabled": hook.enabled,
-        "secret_hint": webhooks.secret_hint(hook.secret),
+        "secret_hint": stored.secret_hint,
+        "encrypted": stored.encrypted,
+        "key_ids": stored.key_ids,
+        "credentials_error": stored.error,
         "created_at": hook.created_at.isoformat(),
     }
     if secret:
-        out["secret"] = hook.secret
+        out["secret"] = webhooks.credentials(hook, keyring).secret
     return out
 
 
-def _webhook_line(hook: Webhook, site_name: str | None) -> None:
+def _webhook_line(hook: Webhook, site_name: str | None, keyring: Keyring | None) -> None:
+    stored = webhooks.StoredCredentials.of(hook, keyring)
     state = "enabled" if hook.enabled else "disabled"
     typer.echo(
         f"{hook.name:<20} {state:<8} {hook.format.value:<5} >= {hook.min_severity.value:<8} "
-        f"{site_name or '(all sites)'}  {hook.url}"
+        f"{site_name or '(all sites)'}  {stored.url or '(URL unreadable)'}"
     )
-    typer.echo(f"    events: {', '.join(hook.events)}  secret: {webhooks.secret_hint(hook.secret)}")
+    typer.echo(
+        f"    events: {', '.join(hook.events)}  secret: {stored.secret_hint or '(unreadable)'}"
+        f"  stored: {stored.describe()}"
+    )
+    if stored.error:
+        typer.secho(f"    cannot open: {stored.error}", fg=typer.colors.RED)
 
 
 EventsOption = Annotated[
@@ -2637,7 +2667,10 @@ def webhooks_add(
     as_json: JsonOutput = False,
     url: DatabaseURL = None,
 ) -> None:
-    """Register a webhook and print its signing secret (shown only this once)."""
+    """Register a webhook and print its signing secret (shown only this once).
+
+    With SENTINEL_WEBHOOK_KEYS set, the URL and secret are stored encrypted."""
+    keyring = _webhook_keyring()
 
     async def work(session: AsyncSession) -> Webhook:
         return await webhooks.create_webhook(
@@ -2649,19 +2682,22 @@ def webhooks_add(
             min_severity=min_severity or Severity.MEDIUM,
             fmt=fmt or WebhookFormat.JSON,
             address_guard=Settings().address_guard(),
+            keyring=keyring,
         )
 
     hook = _run(url, work)
     if as_json:
-        typer.echo(json.dumps(_webhook_json(hook, site, secret=True), indent=2))
+        typer.echo(json.dumps(_webhook_json(hook, site, keyring, secret=True), indent=2))
         return
-    _webhook_line(hook, site)
-    typer.echo(f"secret (store it now; it is not shown again): {hook.secret}")
+    _webhook_line(hook, site, keyring)
+    secret = webhooks.credentials(hook, keyring).secret
+    typer.echo(f"secret (store it now; it is not shown again): {secret}")
 
 
 @webhooks_app.command("list")
 def webhooks_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
-    """List webhooks (secrets are shown as a prefix only)."""
+    """List webhooks (secrets are shown as a prefix only) and how they are stored."""
+    keyring = _webhook_keyring()
 
     async def work(session: AsyncSession) -> tuple[list[Webhook], dict[uuid.UUID, str]]:
         hooks = await webhooks.list_webhooks(session)
@@ -2671,7 +2707,10 @@ def webhooks_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
     if as_json:
         typer.echo(
             json.dumps(
-                [_webhook_json(h, names.get(h.site_id) if h.site_id else None) for h in hooks],
+                [
+                    _webhook_json(h, names.get(h.site_id) if h.site_id else None, keyring)
+                    for h in hooks
+                ],
                 indent=2,
             )
         )
@@ -2679,7 +2718,7 @@ def webhooks_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
     if not hooks:
         typer.echo("no webhooks; add one with: sentinel webhooks add NAME URL")
     for hook in hooks:
-        _webhook_line(hook, names.get(hook.site_id) if hook.site_id else None)
+        _webhook_line(hook, names.get(hook.site_id) if hook.site_id else None, keyring)
 
 
 @webhooks_app.command("update")
@@ -2696,6 +2735,7 @@ def webhooks_update(
     url: DatabaseURL = None,
 ) -> None:
     """Change a webhook. A disabled webhook keeps its pending deliveries for later."""
+    keyring = _webhook_keyring()
 
     async def work(session: AsyncSession) -> tuple[Webhook, str | None]:
         hook = await webhooks.update_webhook(
@@ -2707,26 +2747,29 @@ def webhooks_update(
             fmt=fmt,
             enabled=enabled,
             address_guard=Settings().address_guard() if target is not None else None,
+            keyring=keyring,
         )
         names = await webhooks.site_names(session, [hook])
         return hook, names.get(hook.site_id) if hook.site_id else None
 
     hook, site_name = _run(url, work)
     if as_json:
-        typer.echo(json.dumps(_webhook_json(hook, site_name), indent=2))
+        typer.echo(json.dumps(_webhook_json(hook, site_name, keyring), indent=2))
     else:
-        _webhook_line(hook, site_name)
+        _webhook_line(hook, site_name, keyring)
 
 
 @webhooks_app.command("rotate-secret")
 def webhooks_rotate_secret(name: str, url: DatabaseURL = None) -> None:
     """Replace a webhook's secret and print the new one (shown only this once)."""
+    keyring = _webhook_keyring()
 
     async def work(session: AsyncSession) -> Webhook:
-        return await webhooks.rotate_secret(session, name)
+        return await webhooks.rotate_secret(session, name, keyring=keyring)
 
     hook = _run(url, work)
-    typer.echo(f"new secret for {hook.name} (store it now; it is not shown again): {hook.secret}")
+    secret = webhooks.credentials(hook, keyring).secret
+    typer.echo(f"new secret for {hook.name} (store it now; it is not shown again): {secret}")
 
 
 @webhooks_app.command("remove")
@@ -2738,6 +2781,112 @@ def webhooks_remove(name: str, url: DatabaseURL = None) -> None:
 
     _run(url, work)
     typer.echo(f"removed webhook {name}")
+
+
+@webhooks_app.command("keygen")
+def webhooks_keygen(
+    key_id: Annotated[
+        str | None,
+        typer.Option("--key-id", help="The new key's id (default: k + today's date)."),
+    ] = None,
+) -> None:
+    """Print a new keyring entry (ID=BASE64) for SENTINEL_WEBHOOK_KEYS.
+
+    Put it first in the keyring to encrypt with it, keep the old keys after it until
+    `sentinel webhooks reseal` has moved every webhook over, then remove them.
+    """
+    from script_sentinel import sealing
+
+    kid = key_id or f"k{datetime.now().astimezone():%Y%m%d}"
+    try:
+        sealing.validate_key_id(kid)
+    except KeyringError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+    typer.echo(f"{kid}={sealing.generate_key()}")
+
+
+@webhooks_app.command("reseal")
+def webhooks_reseal(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report what would change; write nothing.")
+    ] = False,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help=f"Like --dry-run, but exit {EXIT_NOT_SEALED} if anything would change or "
+            "can't be opened (for CI or a compliance check).",
+        ),
+    ] = False,
+    plaintext: Annotated[
+        bool,
+        typer.Option(
+            "--plaintext", help="Decrypt instead: store every URL and secret in the clear."
+        ),
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Encrypt every webhook's URL and secret with the keyring's first key.
+
+    Seals rows stored in plaintext (written before a keyring was configured) and re-seals
+    rows encrypted with an older key, so that key can then be removed. Rows that can't be
+    opened are reported and left alone (exit 1). Needs SENTINEL_WEBHOOK_KEYS (or
+    SENTINEL_WEBHOOK_KEYS_FILE).
+    """
+    keyring = _webhook_keyring()
+    if keyring is None:
+        typer.secho(
+            "error: reseal needs a keyring: set SENTINEL_WEBHOOK_KEYS or "
+            "SENTINEL_WEBHOOK_KEYS_FILE (make a key with `sentinel webhooks keygen`)",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    write = not (dry_run or check)
+
+    async def work(session: AsyncSession) -> list[webhooks.ResealOutcome]:
+        return await webhooks.reseal(session, keyring, to_plaintext=plaintext, dry_run=not write)
+
+    outcomes = _run(url, work)
+    counts = {
+        action: sum(1 for o in outcomes if o.action == action)
+        for action in ("sealed", "rewrapped", "decrypted", "current", "unreadable")
+    }
+    if as_json:
+        report = {
+            "primary": None if plaintext else keyring.primary,
+            "written": write,
+            "counts": counts,
+            "outcomes": [
+                {
+                    "webhook": o.webhook,
+                    "field": o.field,
+                    "before": o.before,
+                    "after": o.after,
+                    "action": o.action,
+                    "error": o.error,
+                }
+                for o in outcomes
+            ],
+        }
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        for o in outcomes:
+            line = (
+                f"{o.webhook:<20} {o.field:<6} {o.before or 'plaintext'} -> "
+                f"{o.after or 'plaintext'}  {o.action}"
+            )
+            if o.error:
+                line += f": {o.error}"
+            typer.echo(line)
+        summary = ", ".join(f"{n} {action}" for action, n in counts.items())
+        typer.echo(f"{summary}{'' if write else ' (nothing written)'}")
+    if check and counts["current"] != len(outcomes):
+        raise typer.Exit(code=EXIT_NOT_SEALED)
+    if counts["unreadable"]:
+        raise typer.Exit(code=1)
 
 
 @webhooks_app.command("test")
@@ -2929,6 +3078,7 @@ def worker_run(
     from script_sentinel.telemetry import configure_tracing
 
     settings = Settings()
+    _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
     provider = configure_tracing(settings, service_name=f"{settings.otel_service_name}-worker")
     port = metrics_port or settings.worker_metrics_port
     if port is not None:

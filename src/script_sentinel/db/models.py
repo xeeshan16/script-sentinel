@@ -853,7 +853,9 @@ class Webhook(Base):
     """An endpoint alerts are posted to. ``site_id`` NULL means every site.
 
     ``secret`` is the HMAC key in the Standard Webhooks ``whsec_<base64>`` form. It is
-    shown once, when the webhook is created, and only its prefix afterwards.
+    shown once, when the webhook is created, and only its prefix afterwards. With a
+    keyring, ``url`` and ``secret`` hold sealed values (see sealing.py); open them with
+    ``webhooks.credentials``.
     """
 
     __tablename__ = "webhooks"
@@ -861,8 +863,8 @@ class Webhook(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(64), unique=True)
     site_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
-    url: Mapped[str] = mapped_column(String(2048))
-    secret: Mapped[str] = mapped_column(String(128))
+    url: Mapped[str] = mapped_column(Text)
+    secret: Mapped[str] = mapped_column(Text)
     events: Mapped[list[str]]
     min_severity: Mapped[Severity] = mapped_column(_enum(Severity, "severity"))
     format: Mapped[WebhookFormat] = mapped_column(_enum(WebhookFormat, "webhook_format"))

@@ -280,6 +280,7 @@ def build_worker(
         policy=settings.delivery_policy(),
         clock=clock,
         rng=rng,
+        keyring=settings.webhook_keyring(),
     )
     worker = Worker(
         sessionmaker,

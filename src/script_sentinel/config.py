@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
+    from script_sentinel.sealing import Keyring
     from script_sentinel.signing import Signer
     from script_sentinel.violations import IngestLimits
     from script_sentinel.webhooks import DeliveryPolicy
@@ -223,6 +224,17 @@ class Settings(BaseSettings):
     webhook_retry_max_seconds: float = Field(
         default=3600.0, gt=0, le=7 * 86_400, description="Longest wait between deliveries."
     )
+    webhook_keys: SecretStr | None = Field(
+        default=None,
+        description="Keys that encrypt webhook URLs and signing secrets at rest: `ID=BASE64` "
+        "entries (32 random bytes each, from `sentinel webhooks keygen`), separated by commas "
+        "or newlines. The first key encrypts; the others only decrypt, for rotation.",
+    )
+    webhook_keys_file: str | None = Field(
+        default=None,
+        description="A file with the same entries, one per line (a Docker or Kubernetes "
+        "secret). Not together with webhook_keys.",
+    )
     block_private_addresses: bool = Field(
         default=False,
         description="Refuse to download scripts from, or deliver webhooks to, hosts that "
@@ -413,6 +425,30 @@ class Settings(BaseSettings):
 
         path = Path(self.evidence_signing_key_file).expanduser()
         return Signer(load_private_key(path, self.signing_passphrase()))
+
+    def webhook_keyring(self) -> Keyring | None:
+        """The keyring that seals webhook URLs and secrets, or None to store them as is.
+        Raises KeyringError when the keys can't be read or parsed, so a misconfigured
+        keyring fails at startup. (Checked here rather than when the settings load, so an
+        error never echoes the keys.)"""
+        from script_sentinel.sealing import Keyring, KeyringError
+
+        # Empty counts as unset, so Compose can pass ${SENTINEL_WEBHOOK_KEYS:-} through.
+        keys = self.webhook_keys.get_secret_value().strip() if self.webhook_keys else ""
+        if keys and self.webhook_keys_file:
+            raise KeyringError("set SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE, not both")
+        if keys:
+            return Keyring.parse(keys)
+        if not self.webhook_keys_file:
+            return None
+        from pathlib import Path
+
+        path = Path(self.webhook_keys_file).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise KeyringError(f"cannot read the webhook keys file {path}: {exc}") from None
+        return Keyring.parse(text)
 
     def fetch_limits(self) -> FetchLimits:
         from script_sentinel.fetch import FetchLimits

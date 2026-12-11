@@ -25,6 +25,13 @@ transaction is held across the network. Each result is recorded in its own trans
 
 A process that dies mid-send leaves the delivery pending; it is retried once the lease
 expires. Delivery is therefore at least once.
+
+**At rest.** With a keyring (``SENTINEL_WEBHOOK_KEYS``), a webhook's URL and secret are
+stored sealed (see :mod:`script_sentinel.sealing`), bound to the webhook's id and the
+field. :func:`credentials` opens them. :func:`reseal` seals rows written without a keyring
+and moves rows to the keyring's first key after a rotation. A delivery whose webhook can't
+be opened (no keyring, or its key was removed) is retried like a network error, with the
+reason recorded, and is never sent unsigned.
 """
 
 from __future__ import annotations
@@ -54,7 +61,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from script_sentinel import __version__, outbox
+from script_sentinel import __version__, outbox, sealing
 from script_sentinel.db.models import (
     DeliveryStatus,
     EventKind,
@@ -68,6 +75,7 @@ from script_sentinel.db.models import (
 )
 from script_sentinel.metrics import WEBHOOK_ATTEMPTS
 from script_sentinel.netguard import AddressGuard, BlockedAddressError
+from script_sentinel.sealing import Keyring, UnsealError
 from script_sentinel.sites import (
     ConflictError,
     NotFoundError,
@@ -260,6 +268,68 @@ def render(event: EventView, fmt: WebhookFormat) -> bytes:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+# --- Credentials at rest ---------------------------------------------------------------------
+
+_SEALED_FIELDS = ("url", "secret")
+
+
+def _context(hook_id: uuid.UUID, field_name: str) -> str:
+    return f"webhook/{hook_id}/{field_name}"
+
+
+@dataclass(frozen=True, slots=True)
+class Credentials:
+    """A webhook's URL and signing secret in the clear. Don't log or store these."""
+
+    url: str
+    secret: str
+
+
+def credentials(hook: Webhook, keyring: Keyring | None) -> Credentials:
+    """Open the webhook's stored URL and secret. Raises :class:`UnsealError`."""
+    return Credentials(
+        url=sealing.open_value(hook.url, _context(hook.id, "url"), keyring),
+        secret=sealing.open_value(hook.secret, _context(hook.id, "secret"), keyring),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCredentials:
+    """What a listing shows about a webhook's credentials: the URL and a secret hint when
+    they can be opened, and how they are stored."""
+
+    url: str | None
+    secret_hint: str | None
+    encrypted: bool  # both the URL and the secret are sealed
+    key_ids: list[str]  # the keys that sealed them
+    error: str | None  # why they can't be opened
+
+    @classmethod
+    def of(cls, hook: Webhook, keyring: Keyring | None) -> StoredCredentials:
+        kids = [sealing.key_id(value) for value in (hook.url, hook.secret)]
+        url: str | None = None
+        hint: str | None = None
+        error: str | None = None
+        try:
+            opened = credentials(hook, keyring)
+        except UnsealError as exc:
+            error = str(exc)
+        else:
+            url, hint = opened.url, secret_hint(opened.secret)
+        return cls(
+            url=url,
+            secret_hint=hint,
+            encrypted=all(kid is not None for kid in kids),
+            key_ids=sorted({kid for kid in kids if kid is not None}),
+            error=error,
+        )
+
+    def describe(self) -> str:
+        if self.encrypted:
+            return f"encrypted ({', '.join(self.key_ids)})"
+        return "plaintext" if not self.key_ids else f"partly encrypted ({', '.join(self.key_ids)})"
+
+
 # --- Registry --------------------------------------------------------------------------------
 
 
@@ -330,12 +400,14 @@ async def create_webhook(
     fmt: WebhookFormat = WebhookFormat.JSON,
     secret: str | None = None,
     address_guard: AddressGuard | None = None,
+    keyring: Keyring | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> Webhook:
-    """Register an endpoint. The returned object carries the secret; show it once.
+    """Register an endpoint. Its secret is shown once: open it with :func:`credentials`.
 
     With an ``address_guard``, a URL whose host resolves to an address it refuses is a
-    :class:`ValidationError` (see :func:`check_destination`).
+    :class:`ValidationError` (see :func:`check_destination`). With a ``keyring``, the URL
+    and the secret are stored sealed.
     """
     if secret is not None:
         try:
@@ -346,12 +418,13 @@ async def create_webhook(
     url = validate_url(url)
     await check_destination(url, address_guard)
     now = clock()
+    hook_id = uuid.uuid4()
     hook = Webhook(
-        id=uuid.uuid4(),
+        id=hook_id,
         name=validate_site_name(name),
         site_id=site.id if site else None,
-        url=url,
-        secret=secret or new_secret(),
+        url=sealing.seal(url, _context(hook_id, "url"), keyring),
+        secret=sealing.seal(secret or new_secret(), _context(hook_id, "secret"), keyring),
         events=validate_events(events),
         min_severity=min_severity,
         format=fmt,
@@ -397,14 +470,16 @@ async def update_webhook(
     fmt: WebhookFormat | None = None,
     enabled: bool | None = None,
     address_guard: AddressGuard | None = None,
+    keyring: Keyring | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> Webhook:
-    """Change a webhook; a new ``url`` is checked like :func:`create_webhook` checks one."""
+    """Change a webhook; a new ``url`` is checked like :func:`create_webhook` checks one,
+    and sealed with a ``keyring``."""
     hook = await get_webhook(session, name)
     if url is not None:
         url = validate_url(url)
         await check_destination(url, address_guard)
-        hook.url = url
+        hook.url = sealing.seal(url, _context(hook.id, "url"), keyring)
     if events is not None:
         hook.events = validate_events(events)
     if min_severity is not None:
@@ -419,11 +494,16 @@ async def update_webhook(
 
 
 async def rotate_secret(
-    session: AsyncSession, name: str, *, clock: Callable[[], datetime] = utcnow
+    session: AsyncSession,
+    name: str,
+    *,
+    keyring: Keyring | None = None,
+    clock: Callable[[], datetime] = utcnow,
 ) -> Webhook:
-    """Replace a webhook's secret. Pending deliveries are signed with the new one."""
+    """Replace a webhook's secret (sealed with a ``keyring``). Pending deliveries are signed
+    with the new one; open it with :func:`credentials` to show it once."""
     hook = await get_webhook(session, name)
-    hook.secret = new_secret()
+    hook.secret = sealing.seal(new_secret(), _context(hook.id, "secret"), keyring)
     hook.updated_at = clock()
     await session.flush()
     return hook
@@ -434,6 +514,64 @@ async def delete_webhook(session: AsyncSession, name: str) -> None:
     hook = await get_webhook(session, name)
     await session.delete(hook)
     await session.flush()
+
+
+@dataclass(frozen=True, slots=True)
+class ResealOutcome:
+    """What :func:`reseal` did, or would do, to one field of one webhook.
+
+    ``action`` is ``current`` (already stored as wanted), ``sealed`` (was plaintext),
+    ``rewrapped`` (moved to the first key), ``decrypted`` (``to_plaintext``) or
+    ``unreadable`` (left alone; ``error`` says why).
+    """
+
+    webhook: str
+    field: str
+    before: str | None  # the key that sealed it, None for plaintext
+    after: str | None
+    action: str
+    error: str | None = None
+
+
+async def reseal(
+    session: AsyncSession,
+    keyring: Keyring,
+    *,
+    to_plaintext: bool = False,
+    dry_run: bool = False,
+) -> list[ResealOutcome]:
+    """Store every webhook's URL and secret sealed with the keyring's first key: seal
+    plaintext rows, and move rows sealed with an older key (the step between adding a new
+    key and dropping the old one). ``to_plaintext`` opens them instead, to stop encrypting
+    or to downgrade. Rows that can't be opened are reported and left as they are."""
+    target = None if to_plaintext else keyring.primary
+    hooks = await session.scalars(select(Webhook).order_by(Webhook.name).with_for_update())
+    outcomes = []
+    for hook in hooks:
+        for field_name in _SEALED_FIELDS:
+            stored: str = getattr(hook, field_name)
+            before = sealing.key_id(stored)
+            if before == target:
+                outcomes.append(ResealOutcome(hook.name, field_name, before, before, "current"))
+                continue
+            context = _context(hook.id, field_name)
+            try:
+                plain = keyring.open(stored, context)
+            except UnsealError as exc:
+                outcomes.append(
+                    ResealOutcome(hook.name, field_name, before, before, "unreadable", str(exc))
+                )
+                continue
+            if to_plaintext:
+                action, value = "decrypted", plain
+            else:
+                action = "sealed" if before is None else "rewrapped"
+                value = keyring.seal(plain, context)
+            if not dry_run:
+                setattr(hook, field_name, value)
+            outcomes.append(ResealOutcome(hook.name, field_name, before, target, action))
+    await session.flush()
+    return outcomes
 
 
 async def send_test(
@@ -625,6 +763,7 @@ class _Claimed:
     secret: str
     body: bytes
     lease: datetime
+    error: str | None = None  # the credentials couldn't be opened; nothing is sent
 
 
 @dataclass(slots=True)
@@ -664,10 +803,13 @@ class Dispatcher:
         clock: Callable[[], datetime] = utcnow,
         rng: Callable[[], float] | None = None,
         wall: Callable[[], float] = time.time,
+        keyring: Keyring | None = None,
     ) -> None:
         """``clock`` schedules attempts; ``wall`` stamps signatures, which receivers check
-        against their own clocks, so it stays real time even when ``clock`` is not."""
+        against their own clocks, so it stays real time even when ``clock`` is not.
+        ``keyring`` opens sealed webhook credentials."""
         self._sessionmaker = sessionmaker
+        self.keyring = keyring
         self.sender = sender
         self._wall = wall
         self.policy = policy or DeliveryPolicy()
@@ -705,13 +847,22 @@ class Dispatcher:
                 )
                 if taken.rowcount != 1:  # type: ignore[attr-defined]
                     continue
+                body = render(EventView.of(event), hook.format)
+                try:
+                    opened = credentials(hook, self.keyring)
+                except UnsealError as exc:
+                    # Recorded as a failed attempt, so it is retried once the keyring is
+                    # fixed (or fails for good after max_attempts), never sent unsigned.
+                    error = f"cannot open the credentials of webhook {hook.name}: {exc}"
+                    claimed.append(_Claimed(delivery_id, attempts, "", "", body, lease, error))
+                    continue
                 claimed.append(
                     _Claimed(
                         delivery_id=delivery_id,
                         attempts=attempts,
-                        url=hook.url,
-                        secret=hook.secret,
-                        body=render(EventView.of(event), hook.format),
+                        url=opened.url,
+                        secret=opened.secret,
+                        body=body,
                         lease=lease,
                     )
                 )
@@ -750,6 +901,10 @@ class Dispatcher:
                 WEBHOOK_ATTEMPTS.labels("retrying").inc()
 
     async def _deliver(self, item: _Claimed, stats: DispatchStats) -> None:
+        if item.error is not None:
+            stats.errors.append(f"{item.delivery_id}: {item.error}")
+            await self._record(item, SendResult(error=item.error), stats)
+            return
         timestamp = int(self._wall())
         headers = signed_headers(item.secret, str(item.delivery_id), timestamp, item.body)
         # The URL stays out of the span: for Slack and similar it is itself a credential.
