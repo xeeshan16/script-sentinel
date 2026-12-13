@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
-from script_sentinel import evidence, explain
+from script_sentinel import evidence, explain, findings
 from script_sentinel.api.auth import Operator, Reader
 from script_sentinel.api.schemas import ErrorOut, ExplanationOut
 from script_sentinel.api.sites import Session
@@ -77,6 +77,8 @@ async def explain_finding(
     fails, the built-in explanation comes back with ``fallback`` saying why. Advisory: it
     never changes the finding.
     """
+    _, site_name = await findings.get_finding(session, finding_id)
+    who.check(site_name, f"finding {finding_id} not found")
     explainer: explain.Explainer = request.app.state.explainer
     result = await explain.explain_finding(session, finding_id, explainer, refresh=refresh)
     return ExplanationOut(

@@ -13,6 +13,15 @@ address (see :class:`~script_sentinel.ratelimit.FailureThrottle`). Once an addre
 used up ``SENTINEL_AUTH_FAILURE_BURST``, its requests get ``429`` with ``Retry-After``
 before any key is looked up, so a flood of guesses costs no database queries. A request
 without any key is refused but not counted: that is a misconfigured client, not a guess.
+
+A site-scoped key (``sentinel keys create --site``) reaches:
+
+* the ``/v1/sites/{name}/…`` endpoints of its sites; another site's answer ``404`` as if
+  it didn't exist, so a key can't learn which sites there are;
+* the endpoints in :data:`SITE_FILTERED`, which span sites or name an object by id: their
+  handlers show it only its sites (``Principal.reaches`` / ``Principal.check``);
+* nothing else: an endpoint that spans every site (creating sites, webhooks, deliveries,
+  the ingest status) answers ``403``.
 """
 
 from __future__ import annotations
@@ -30,14 +39,44 @@ from script_sentinel.config import Settings
 from script_sentinel.db.models import ApiKeyRole
 from script_sentinel.metrics import AUTH_FAILURES
 from script_sentinel.ratelimit import FailureThrottle, retry_after
+from script_sentinel.sites import NotFoundError
+
+# (method, route) pairs a site-scoped key may call outside /v1/sites/{name}: each handler
+# filters what it returns, or checks the site of the object it was asked for.
+SITE_FILTERED = frozenset(
+    {
+        ("GET", "/v1/sites"),
+        ("GET", "/v1/schedules"),
+        ("GET", "/v1/alerts"),
+        ("GET", "/v1/scans/{scan_id}"),
+        ("GET", "/v1/findings/{finding_id}"),
+        ("POST", "/v1/findings/{finding_id}/acknowledge"),
+        ("POST", "/v1/findings/{finding_id}/resolve"),
+        ("POST", "/v1/findings/{finding_id}/reopen"),
+        ("POST", "/v1/findings/{finding_id}/explain"),
+    }
+)
+SITE_ROUTES = "/v1/sites/{name}"
 
 
 @dataclass(frozen=True, slots=True)
 class Principal:
-    """Who is calling. ``name`` is None when authentication is off."""
+    """Who is calling. ``name`` is None when authentication is off; ``sites`` is None for
+    a key that reaches every site, otherwise the names of the sites it reaches."""
 
     name: str | None
     role: ApiKeyRole
+    sites: frozenset[str] | None = None
+
+    def reaches(self, site: str) -> bool:
+        return self.sites is None or site in self.sites
+
+    def check(self, site: str, missing: str) -> None:
+        """Raise ``NotFoundError(missing)`` unless the key reaches ``site``: an object in
+        another site looks exactly like one that doesn't exist."""
+        if not self.reaches(site):
+            AUTH_FAILURES.labels("forbidden").inc()
+            raise NotFoundError(missing)
 
     def actor(self, claimed: str | None) -> str:
         """The actor to record for a change.
@@ -102,6 +141,21 @@ _SCHEME = HTTPBearer(auto_error=False, description="An API key from `sentinel ke
 _Credentials = Annotated[HTTPAuthorizationCredentials | None, Depends(_SCHEME)]
 
 
+def _check_scope(request: Request, who: Principal) -> None:
+    route = request.scope.get("route")
+    template = getattr(route, "path", "")
+    if template == SITE_ROUTES or template.startswith(SITE_ROUTES + "/"):
+        site = str(request.path_params.get("name", ""))
+        who.check(site, f"site {site!r} not found")
+    elif (request.method, template) not in SITE_FILTERED:
+        AUTH_FAILURES.labels("forbidden").inc()
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"the API key {who.name!r} is limited to some sites; this endpoint covers every "
+            "site and needs a key that isn't",
+        )
+
+
 def require(
     needed: ApiKeyRole,
 ) -> Callable[[Request, HTTPAuthorizationCredentials | None], Coroutine[Any, Any, Principal]]:
@@ -118,6 +172,7 @@ def require(
             async with request.app.state.sessionmaker() as session, session.begin():
                 key = await auth.authenticate(session, token)
                 name, role = key.name, key.role
+                sites = await auth.key_sites(session, key)
         except auth.AuthError as exc:
             if throttle is not None:
                 throttle.fail(address)
@@ -128,8 +183,11 @@ def require(
                 status.HTTP_403_FORBIDDEN,
                 f"the API key {name!r} has the {role.value} role; this needs {needed.value}",
             )
+        principal = Principal(name, role, sites)
+        if sites is not None:
+            _check_scope(request, principal)
         trace.get_current_span().set_attribute("enduser.id", name)
-        return Principal(name, role)
+        return principal
 
     dependency.__name__ = f"require_{needed.value}"
     return dependency

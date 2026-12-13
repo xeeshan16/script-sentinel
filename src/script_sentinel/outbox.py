@@ -229,13 +229,17 @@ async def list_events(
     session: AsyncSession,
     site_id: uuid.UUID | None = None,
     *,
+    site_ids: Sequence[uuid.UUID] | None = None,
     kind: EventKind | None = None,
     limit: int = 50,
 ) -> list[OutboxEvent]:
-    """Events, newest first, optionally for one site or of one kind."""
+    """Events, newest first, optionally for one site (or any of ``site_ids``) or of one
+    kind."""
     query = select(OutboxEvent).order_by(OutboxEvent.created_at.desc(), OutboxEvent.id)
     if site_id is not None:
         query = query.where(OutboxEvent.site_id == site_id)
+    if site_ids is not None:
+        query = query.where(OutboxEvent.site_id.in_(site_ids))
     if kind is not None:
         query = query.where(OutboxEvent.kind == kind)
     return list(await session.scalars(query.limit(limit)))

@@ -9,9 +9,9 @@ from alembic.migration import MigrationContext
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Connection
 
-from script_sentinel import authorization, scanner, sites
+from script_sentinel import auth, authorization, scanner, sites
 from script_sentinel.db import make_engine, make_sessionmaker, migrate
-from script_sentinel.db.models import Base, PolicyKind, ScanTrigger
+from script_sentinel.db.models import ApiKeyRole, Base, PolicyKind, ScanTrigger
 from script_sentinel.fetch import PageFetcher
 from tests.conftest import FixtureSite
 
@@ -36,6 +36,7 @@ TABLES = {
     "webhook_deliveries",
     "finding_explanations",
     "api_keys",
+    "api_key_sites",
 }
 
 
@@ -81,7 +82,7 @@ def test_upgrade_and_downgrade_round_trip(database_url: str) -> None:
 
 def test_current_prints_the_revision(sqlite_url: str, capsys: pytest.CaptureFixture[str]) -> None:
     migrate.current(sqlite_url)
-    assert "0012" in capsys.readouterr().out
+    assert "0013" in capsys.readouterr().out
 
 
 def _counts(database_url: str) -> dict[str, int]:
@@ -195,3 +196,38 @@ def test_0005_keeps_findings_both_ways(
     migrate.upgrade(database_url)
     assert asyncio.run(count("SELECT count(*) FROM findings")) == 1
     assert _counts(database_url) == before
+
+
+def test_0013_downgrade_revokes_site_scoped_keys(database_url: str) -> None:
+    """Without the flag a scoped key would reach every site, so it can't survive one."""
+
+    async def setup() -> None:
+        engine = make_engine(database_url)
+        try:
+            async with make_sessionmaker(engine)() as session, session.begin():
+                await sites.create_site(
+                    session,
+                    name="shop",
+                    allowed_origins=["https://shop.example.com"],
+                    scan_interval_hours=24,
+                )
+                await auth.create_key(session, "ops", ApiKeyRole.ADMIN)
+                await auth.create_key(session, "team", ApiKeyRole.ADMIN, sites=["shop"])
+        finally:
+            await engine.dispose()
+
+    async def revoked() -> dict[str, bool]:
+        engine = make_engine(database_url)
+        try:
+            async with engine.connect() as conn:
+                rows = await conn.execute(text("SELECT name, revoked_at FROM api_keys"))
+                return {name: at is not None for name, at in rows}
+        finally:
+            await engine.dispose()
+
+    asyncio.run(setup())
+    migrate.downgrade(database_url, "0012")
+    assert _tables_in(database_url) == TABLES - {"api_key_sites"}
+    assert asyncio.run(revoked()) == {"ops": False, "team": True}
+    migrate.upgrade(database_url)
+    assert asyncio.run(revoked()) == {"ops": False, "team": True}

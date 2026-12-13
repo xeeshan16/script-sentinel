@@ -97,6 +97,7 @@ async def list_sites(who: Reader, session: Session) -> SiteList:
                 updated_at=s.site.updated_at,
             )
             for s in await sites.list_sites(session)
+            if who.reaches(s.site.name)
         ]
     )
 

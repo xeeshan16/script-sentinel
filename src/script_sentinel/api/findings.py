@@ -61,6 +61,7 @@ async def list_findings(
 async def get_finding(who: Reader, finding_id: uuid.UUID, session: Session) -> FindingDetail:
     """One finding with its evidence (for a change: the diff and what it references)."""
     finding, site_name = await findings.get_finding(session, finding_id)
+    who.check(site_name, f"finding {finding_id} not found")
     return _detail(finding, site_name)
 
 
@@ -71,6 +72,8 @@ async def _set(
     body: FindingStatusIn,
     who: Principal,
 ) -> FindingDetail:
+    _, site_name = await findings.get_finding(session, finding_id)
+    who.check(site_name, f"finding {finding_id} not found")
     finding, site_name = await findings.set_status(
         session, finding_id, status, actor=who.actor(body.actor), note=body.note
     )

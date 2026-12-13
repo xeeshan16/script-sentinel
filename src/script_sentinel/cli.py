@@ -3392,13 +3392,16 @@ keys_app = typer.Typer(
 app.add_typer(keys_app, name="keys")
 
 
-def _key_json(key: ApiKey) -> dict[str, Any]:
+def _key_json(key: ApiKey, sites: list[str] | None = None) -> dict[str, Any]:
+    """``sites`` are a site-scoped key's sites (None or empty for an unscoped key)."""
     now = utcnow()
     return {
         "name": key.name,
         "role": key.role.value,
         "prefix": f"{auth.TOKEN_PREFIX}{key.prefix}",
         "active": auth.is_active(key, now),
+        # null: every site; a list (possibly empty, once its sites are deleted): only those.
+        "sites": sorted(set(sites or [])) if key.site_scoped else None,
         "created_at": _ts(key.created_at),
         "expires_at": _ts(key.expires_at),
         "last_used_at": _ts(key.last_used_at),
@@ -3420,6 +3423,14 @@ def keys_create(
     expires_in_days: Annotated[
         int | None, typer.Option(min=1, max=3650, help="Expire the key after this many days.")
     ] = None,
+    site: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--site",
+            help="Limit the key to this site (repeat for more). Without it the key reaches "
+            "every site.",
+        ),
+    ] = None,
     token_only: Annotated[
         bool, typer.Option("--token-only", help="Print only the token (for scripts).")
     ] = False,
@@ -3430,8 +3441,10 @@ def keys_create(
 
     async def work(session: AsyncSession) -> tuple[dict[str, Any], str]:
         expires = timedelta(days=expires_in_days) if expires_in_days else None
-        key, token = await auth.create_key(session, name, role, expires_in=expires)
-        return _key_json(key), token
+        key, token = await auth.create_key(
+            session, name, role, expires_in=expires, sites=site or None
+        )
+        return _key_json(key, site), token
 
     out, token = _run(url, work)
     if token_only:
@@ -3439,7 +3452,8 @@ def keys_create(
     elif as_json:
         typer.echo(json.dumps({**out, "token": token}, indent=2))
     else:
-        typer.echo(f"created {out['role']} key {out['name']!r}")
+        scope = f" for {', '.join(out['sites'])}" if out["sites"] is not None else ""
+        typer.echo(f"created {out['role']} key {out['name']!r}{scope}")
         typer.echo(f"token: {token}")
         typer.echo(
             "Store it now; it is not shown again. Send it as 'Authorization: Bearer <token>'."
@@ -3451,7 +3465,8 @@ def keys_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
     """List keys (never their tokens)."""
 
     async def work(session: AsyncSession) -> list[dict[str, Any]]:
-        return [_key_json(k) for k in await auth.list_keys(session)]
+        scoped = await auth.sites_of_keys(session)
+        return [_key_json(k, scoped.get(k.name)) for k in await auth.list_keys(session)]
 
     rows = _run(url, work)
     if as_json:
@@ -3463,9 +3478,46 @@ def keys_list(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
     for row in rows:
         state = "active" if row["active"] else "REVOKED" if row["revoked_at"] else "EXPIRED"
         used = row["last_used_at"] or "never"
+        sites = _scope_text(row["sites"])
         typer.echo(
             f"{row['name']:<24} {row['role']:<9} {state:<8} {row['prefix']}…  last used {used}"
+            f"  {sites}"
         )
+
+
+def _scope_text(sites: list[str] | None) -> str:
+    if sites is None:
+        return "all sites"
+    return f"sites: {', '.join(sites)}" if sites else "sites: none (all deleted)"
+
+
+@keys_app.command("scope")
+def keys_scope(
+    name: Annotated[str, typer.Argument(help="The key to change.")],
+    site: Annotated[
+        list[str] | None,
+        typer.Option("--site", help="Limit the key to this site (repeat for more)."),
+    ] = None,
+    all_sites: Annotated[
+        bool, typer.Option("--all-sites", help="Let the key reach every site.")
+    ] = False,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """Change which sites a key reaches: replace its sites with --site, or lift the limit
+    with --all-sites. Applies from the key's next request."""
+    if bool(site) == all_sites:
+        raise typer.BadParameter("pass one or more --site, or --all-sites")
+
+    async def work(session: AsyncSession) -> dict[str, Any]:
+        key = await auth.set_key_sites(session, name, None if all_sites else site)
+        return _key_json(key, site)
+
+    out = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps(out, indent=2))
+    else:
+        typer.echo(f"key {out['name']!r} now reaches {_scope_text(out['sites'])}")
 
 
 @keys_app.command("revoke")
@@ -3477,7 +3529,9 @@ def keys_revoke(
     """Revoke a key for good. Requests with it are refused from now on."""
 
     async def work(session: AsyncSession) -> dict[str, Any]:
-        return _key_json(await auth.revoke_key(session, name))
+        key = await auth.revoke_key(session, name)
+        sites = await auth.key_sites(session, key)
+        return _key_json(key, sorted(sites) if sites is not None else None)
 
     out = _run(url, work)
     if as_json:

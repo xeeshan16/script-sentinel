@@ -50,7 +50,8 @@ def _schedule(view: schedule.ScheduleView) -> ScheduleOut:
 @router.get("/v1/schedules")
 async def list_schedules(who: Reader, session: Session) -> ScheduleList:
     """Every site's schedule, with whether it has gone 7 days without a successful scan."""
-    return ScheduleList(schedules=[_schedule(v) for v in await schedule.list_schedules(session)])
+    views = await schedule.list_schedules(session)
+    return ScheduleList(schedules=[_schedule(v) for v in views if who.reaches(v.site)])
 
 
 @router.get("/v1/sites/{name}/schedule", responses=_ERRORS)
@@ -219,8 +220,16 @@ async def list_alerts(
     kind: EventKind | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
 ) -> AlertList:
-    """Alerts the outbox raised, newest first, with how many webhooks each went to."""
-    site_id = (await sites.get_site(session, site)).id if site else None
-    events = await outbox.list_events(session, site_id, kind=kind, limit=limit)
+    """Alerts the outbox raised, newest first, with how many webhooks each went to.
+
+    A site-scoped key sees its sites' alerts only (not the ones about no site)."""
+    if site:
+        who.check(site, f"site {site!r} not found")
+        site_ids = [(await sites.get_site(session, site)).id]
+    elif who.sites is not None:
+        site_ids = [s.site.id for s in await sites.list_sites(session) if who.reaches(s.site.name)]
+    else:
+        site_ids = None
+    events = await outbox.list_events(session, site_ids=site_ids, kind=kind, limit=limit)
     counts = await outbox.delivery_counts(session, [e.id for e in events])
     return AlertList(alerts=[AlertOut.of(e, counts.get(e.id, 0)) for e in events])

@@ -46,7 +46,8 @@ HTTP_DURATION = Histogram(
 AUTH_FAILURES = Counter(
     "sentinel_auth_failures",
     "Requests refused by API key checks: missing, malformed, unknown, revoked, expired, "
-    "forbidden (a valid key without the role), or throttled (too many failed "
+    "forbidden (a valid key without the role, or outside the sites it is limited to), or "
+    "throttled (too many failed "
     "attempts from the client's address).",
     ["reason"],
 )

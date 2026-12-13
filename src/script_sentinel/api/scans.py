@@ -168,6 +168,7 @@ async def list_scans(
 @router.get("/v1/scans/{scan_id}", responses=_ERRORS)
 async def get_scan(who: Reader, scan_id: uuid.UUID, session: Session) -> ScanDetail:
     scan, site_name = await scanner.get_scan(session, scan_id)
+    who.check(site_name, f"scan {scan_id} not found")
     return _detail(scan, site_name, await findings.scan_findings(session, scan_id))
 
 

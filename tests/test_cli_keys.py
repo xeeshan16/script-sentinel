@@ -61,7 +61,57 @@ def test_create_list_and_revoke_keys(url: str) -> None:
     text = _invoke("keys", "list")[1].splitlines()
     assert text[1].split()[:3] == ["ci", "operator", "REVOKED"]
     assert text[0].split()[:3] == ["alice@example.com", "admin", "active"]
-    assert text[0].endswith("last used never")
+    assert text[0].endswith("last used never  all sites")
+
+
+def test_keys_can_be_limited_to_sites(url: str) -> None:
+    for name in ("shop", "blog"):
+        assert _invoke("sites", "add", name, "-o", f"https://{name}.example.com")[0] == 0
+    code, out = _invoke("keys", "create", "team", "--role", "operator", "--site", "shop")
+    assert (code, out.splitlines()[0]) == (0, "created operator key 'team' for shop")
+    created = json.loads(
+        _invoke("keys", "create", "both", "--site", "shop", "--site", "blog", "--json")[1]
+    )
+    assert created["sites"] == ["blog", "shop"]
+    assert json.loads(_invoke("keys", "create", "all", "--json")[1])["sites"] is None
+
+    listed = {k["name"]: k["sites"] for k in json.loads(_invoke("keys", "list", "--json")[1])}
+    assert listed == {"all": None, "both": ["blog", "shop"], "team": ["shop"]}
+    text = _invoke("keys", "list")[1].splitlines()
+    assert text[0].endswith("all sites")
+    assert text[2].endswith("sites: shop")
+
+    assert _invoke("keys", "scope", "team", "--site", "blog") == (
+        0,
+        "key 'team' now reaches sites: blog\n",
+    )
+    assert _invoke("keys", "scope", "both", "--all-sites") == (
+        0,
+        "key 'both' now reaches all sites\n",
+    )
+    scoped = json.loads(
+        _invoke("keys", "scope", "team", "--site", "shop", "--site", "blog", "--json")[1]
+    )
+    assert scoped["sites"] == ["blog", "shop"]
+    revoked = json.loads(_invoke("keys", "revoke", "team", "--json")[1])
+    assert revoked["sites"] == ["blog", "shop"]
+
+    assert _invoke("sites", "remove", "blog", "--yes")[0] == 0
+    assert _invoke("keys", "list")[1].splitlines()[2].endswith("sites: shop")
+    assert _invoke("sites", "remove", "shop", "--yes")[0] == 0
+    assert _invoke("keys", "list")[1].splitlines()[2].endswith("sites: none (all deleted)")
+
+
+def test_key_scope_errors_exit_cleanly(url: str) -> None:
+    assert _invoke("sites", "add", "shop", "-o", "https://shop.example.com")[0] == 0
+    code, out = _invoke("keys", "create", "team", "--site", "nope")
+    assert (code, "site 'nope' not found" in out) == (1, True)
+    assert _invoke("keys", "create", "team", "--site", "shop")[0] == 0
+    for args in ((), ("--site", "shop", "--all-sites")):
+        code, out = _invoke("keys", "scope", "team", *args)
+        assert (code, "pass one or more --site, or --all-sites" in out) == (2, True)
+    code, out = _invoke("keys", "scope", "ghost", "--all-sites")
+    assert (code, "no API key named 'ghost'" in out) == (1, True)
 
 
 def test_key_errors_exit_cleanly(url: str) -> None:

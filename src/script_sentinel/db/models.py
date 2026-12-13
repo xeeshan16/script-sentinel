@@ -879,6 +879,10 @@ class ApiKey(Base):
     The token is shown once, when the key is created; only ``prefix`` (its public part,
     used to find the row) and the SHA-256 of the whole token are stored. ``name`` is what
     the audit trail records as the actor for changes made with the key.
+
+    A ``site_scoped`` key only reaches the sites listed for it in ``api_key_sites``. The
+    flag is separate from the list so that deleting a key's last site leaves it reaching
+    nothing rather than everything.
     """
 
     __tablename__ = "api_keys"
@@ -892,6 +896,21 @@ class ApiKey(Base):
     expires_at: Mapped[datetime | None]
     last_used_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    site_scoped: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+
+
+class ApiKeySite(Base):
+    """A site a site-scoped API key may reach."""
+
+    __tablename__ = "api_key_sites"
+    __table_args__ = (Index("ix_api_key_sites_site_id", "site_id"),)
+
+    api_key_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("api_keys.id", ondelete="CASCADE"), primary_key=True
+    )
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
+    )
 
 
 class OutboxEvent(Base):

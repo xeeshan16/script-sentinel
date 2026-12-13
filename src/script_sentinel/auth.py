@@ -9,6 +9,11 @@ Each key has a role (:class:`~script_sentinel.db.models.ApiKeyRole`); a role inc
 ones below it. The key's name is the actor the audit trail records for changes made with
 it, so a client can't write someone else's name into the trail.
 
+A key can be limited to some sites (``site_scoped``): it then reaches only those sites'
+endpoints, and the lists that span sites show it only theirs (see
+:mod:`script_sentinel.api.auth`). A scoped key whose sites were all deleted reaches
+nothing; it never falls back to every site.
+
 Keys are managed with the CLI (``sentinel keys``), which talks to the database directly:
 whoever can do that already controls the service, so no key can mint other keys.
 """
@@ -19,13 +24,13 @@ import hashlib
 import hmac
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from script_sentinel.db.models import ApiKey, ApiKeyRole, utcnow
+from script_sentinel.db.models import ApiKey, ApiKeyRole, ApiKeySite, Site, utcnow
 from script_sentinel.sites import ConflictError, NotFoundError, ValidationError
 
 TOKEN_PREFIX = "sst_"
@@ -75,20 +80,37 @@ def is_active(key: ApiKey, now: datetime) -> bool:
     return key.revoked_at is None and (key.expires_at is None or key.expires_at > now)
 
 
+async def _resolve_sites(session: AsyncSession, names: Iterable[str]) -> list[Site]:
+    wanted = sorted(set(names))
+    if not wanted:
+        raise ValidationError("a site-scoped key needs at least one site")
+    found = list(await session.scalars(select(Site).where(Site.name.in_(wanted))))
+    missing = sorted(set(wanted) - {site.name for site in found})
+    if missing:
+        listed = ", ".join(repr(n) for n in missing)
+        raise NotFoundError(f"site{'s' if len(missing) > 1 else ''} {listed} not found")
+    return found
+
+
 async def create_key(
     session: AsyncSession,
     name: str,
     role: ApiKeyRole,
     *,
     expires_in: timedelta | None = None,
+    sites: Iterable[str] | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> tuple[ApiKey, str]:
-    """Issue a key. Returns the row and the token, which is not stored anywhere."""
+    """Issue a key. Returns the row and the token, which is not stored anywhere.
+
+    ``sites`` limits the key to those sites (which must exist); None reaches every site.
+    """
     validate_name(name)
     if expires_in is not None and expires_in <= timedelta(0):
         raise ValidationError("a key's lifetime must be positive")
     if await session.scalar(select(ApiKey.id).where(ApiKey.name == name)) is not None:
         raise ConflictError(f"an API key named {name!r} already exists")
+    scope = await _resolve_sites(session, sites) if sites is not None else None
     prefix, token = new_token()
     now = clock()
     key = ApiKey(
@@ -98,10 +120,51 @@ async def create_key(
         token_sha256=hash_token(token),
         created_at=now,
         expires_at=now + expires_in if expires_in is not None else None,
+        site_scoped=scope is not None,
     )
     session.add(key)
     await session.flush()
+    session.add_all(ApiKeySite(api_key_id=key.id, site_id=site.id) for site in scope or ())
+    await session.flush()
     return key, token
+
+
+async def key_sites(session: AsyncSession, key: ApiKey) -> frozenset[str] | None:
+    """The names of the sites ``key`` reaches, or None for every site."""
+    if not key.site_scoped:
+        return None
+    names = await session.scalars(
+        select(Site.name)
+        .join(ApiKeySite, ApiKeySite.site_id == Site.id)
+        .where(ApiKeySite.api_key_id == key.id)
+    )
+    return frozenset(names)
+
+
+async def set_key_sites(session: AsyncSession, name: str, sites: Iterable[str] | None) -> ApiKey:
+    """Limit a key to ``sites`` (replacing its current ones), or let it reach every site
+    with None. Takes effect on the key's next request."""
+    key = await get_key(session, name)
+    scope = await _resolve_sites(session, sites) if sites is not None else None
+    await session.execute(delete(ApiKeySite).where(ApiKeySite.api_key_id == key.id))
+    key.site_scoped = scope is not None
+    session.add_all(ApiKeySite(api_key_id=key.id, site_id=site.id) for site in scope or ())
+    await session.flush()
+    return key
+
+
+async def sites_of_keys(session: AsyncSession) -> dict[str, list[str]]:
+    """Each site-scoped key's name with its sites' names, sorted (for listings)."""
+    rows = await session.execute(
+        select(ApiKey.name, Site.name)
+        .join(ApiKeySite, ApiKeySite.api_key_id == ApiKey.id)
+        .join(Site, Site.id == ApiKeySite.site_id)
+        .order_by(ApiKey.name, Site.name)
+    )
+    out: dict[str, list[str]] = {}
+    for key_name, site_name in rows:
+        out.setdefault(key_name, []).append(site_name)
+    return out
 
 
 async def list_keys(session: AsyncSession) -> list[ApiKey]:

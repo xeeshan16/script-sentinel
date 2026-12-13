@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from script_sentinel import auth
+from script_sentinel import auth, sites
 from script_sentinel.db.models import ApiKey, ApiKeyRole
 from script_sentinel.sites import ConflictError, NotFoundError, ValidationError
 
@@ -154,3 +154,68 @@ def test_roles_include_the_ones_below_them() -> None:
     assert auth.allows(reader, reader)
     assert not auth.allows(reader, operator)
     assert not auth.allows(reader, admin)
+
+
+async def _sites(session: AsyncSession, *names: str) -> None:
+    for name in names:
+        await sites.create_site(
+            session,
+            name=name,
+            allowed_origins=[f"https://{name}.example.com"],
+            scan_interval_hours=24,
+        )
+
+
+async def test_a_key_can_be_limited_to_sites(session: AsyncSession) -> None:
+    await _sites(session, "shop", "blog", "docs")
+    everywhere, _ = await auth.create_key(session, "ops", ApiKeyRole.ADMIN)
+    team, _ = await auth.create_key(
+        session, "shop-team", ApiKeyRole.OPERATOR, sites=["shop", "docs", "shop"]
+    )
+    await session.commit()
+
+    assert (everywhere.site_scoped, team.site_scoped) == (False, True)
+    assert await auth.key_sites(session, everywhere) is None
+    assert await auth.key_sites(session, team) == frozenset({"shop", "docs"})
+    assert await auth.sites_of_keys(session) == {"shop-team": ["docs", "shop"]}
+
+
+async def test_scopes_name_existing_sites(session: AsyncSession) -> None:
+    await _sites(session, "shop")
+    with pytest.raises(NotFoundError, match=r"^site 'blog' not found$"):
+        await auth.create_key(session, "a", ApiKeyRole.READER, sites=["shop", "blog"])
+    with pytest.raises(NotFoundError, match=r"^sites 'blog', 'docs' not found$"):
+        await auth.create_key(session, "a", ApiKeyRole.READER, sites=["docs", "blog"])
+    with pytest.raises(ValidationError, match="at least one site"):
+        await auth.create_key(session, "a", ApiKeyRole.READER, sites=[])
+    assert await auth.list_keys(session) == []
+
+
+async def test_a_key_scope_can_be_changed_or_lifted(session: AsyncSession) -> None:
+    await _sites(session, "shop", "blog")
+    key, _ = await auth.create_key(session, "team", ApiKeyRole.READER, sites=["shop"])
+    await session.commit()
+
+    await auth.set_key_sites(session, "team", ["blog"])
+    assert await auth.key_sites(session, key) == frozenset({"blog"})
+    await auth.set_key_sites(session, "team", None)
+    assert await auth.key_sites(session, key) is None
+    assert await auth.sites_of_keys(session) == {}
+    await auth.set_key_sites(session, "team", ["shop", "blog"])
+    assert await auth.key_sites(session, key) == frozenset({"shop", "blog"})
+    with pytest.raises(NotFoundError, match="site 'nope' not found"):
+        await auth.set_key_sites(session, "team", ["nope"])
+    with pytest.raises(NotFoundError, match="no API key named 'ghost'"):
+        await auth.set_key_sites(session, "ghost", ["shop"])
+
+
+async def test_deleting_its_sites_leaves_a_key_reaching_nothing(session: AsyncSession) -> None:
+    await _sites(session, "shop", "blog")
+    key, _ = await auth.create_key(session, "team", ApiKeyRole.ADMIN, sites=["shop"])
+    await session.commit()
+
+    await sites.delete_site(session, "shop")
+    await session.commit()
+    await session.refresh(key)
+    # Not None ("every site"): the scope stays, with nothing left in it.
+    assert await auth.key_sites(session, key) == frozenset()
