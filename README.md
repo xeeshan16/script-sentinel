@@ -127,7 +127,7 @@ alerted anyone (`warn`).
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
-| API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 |
+| API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429`. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes and the throttle: maintenance) |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
@@ -619,6 +619,26 @@ erDiagram
   change or a finding's handling is the key's name; a request may repeat it, and naming
   anyone else is a `422`. `SENTINEL_AUTH_MODE=off` exists for local trials and the server
   warns when it starts that way.
+- **Keys that only reach their sites.** A key created with `--site` reaches those sites'
+  `/v1/sites/{name}/…` endpoints. Another site, or a scan or finding that belongs to one,
+  answers `404` with the same body as something that doesn't exist, so the key can't find
+  out which sites there are. The lists that span sites (sites, schedules, alerts) show only
+  its sites, and the endpoints that cover every site (creating sites, webhooks, deliveries,
+  the ingest status) answer `403`. The check is in the key dependency, which knows the
+  route template: everything under `/v1/sites/{name}` is checked by name, and the handlers
+  of the few routes listed in `SITE_FILTERED` filter or check by the object's site.
+  Everything else is refused, so a new cross-site route is closed to scoped keys until
+  someone decides otherwise; a test calls every such route with a scoped key. The scope is
+  a flag plus a join table, so a key whose sites were all deleted reaches nothing (not
+  everything), and a re-created site of the same name is a new site it doesn't reach.
+- **Guessing is throttled before it costs a query.** Failed attempts (malformed, unknown,
+  revoked or expired keys) are counted per client address in a token bucket. Once an
+  address has used up `SENTINEL_AUTH_FAILURE_BURST`, its requests get `429` with
+  `Retry-After` before any key is looked up, so a flood of bad keys never reaches the
+  database. Requests without a key and valid keys without the role aren't charged, and a
+  working key is never slowed down until its address starts failing. At most
+  `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` addresses are tracked: refilled buckets are dropped
+  first, then the longest idle.
 - **Metrics that can't explode or leak.** Requests are labelled by route template
   (`/v1/sites/{name}`), unknown methods become `OTHER`, unmatched paths `unmatched`. Scan,
   finding, report and delivery counters are incremented where the work happens, so the
@@ -1906,6 +1926,54 @@ sentinel_auth_failures_total{reason="forbidden"} 1.0
 (Output above is from a real run against SQLite and the fixture shop, with the tokens cut
 short; the JSON was piped through `jq`.)
 
+A key can be limited to some sites. Here `shop-team` reaches `shop` only; `blog` looks as if
+it didn't exist, and an endpoint that covers every site is refused:
+
+```console
+$ uv run sentinel keys create shop-team --role operator --site shop
+created operator key 'shop-team' for shop
+token: sst_7b2ce797664c_xW3X…
+Store it now; it is not shown again. Send it as 'Authorization: Bearer <token>'.
+$ SENTINEL_AUTH_FAILURE_BURST=5 uv run sentinel serve --port 8080
+$ curl -s -H "authorization: Bearer $TEAM" localhost:8080/v1/sites | jq -c "[.sites[].name]"
+["shop"]
+$ curl -s -H "authorization: Bearer $TEAM" localhost:8080/v1/sites/blog
+{"detail":"site 'blog' not found"}
+$ curl -s -X POST -H "authorization: Bearer $TEAM" localhost:8080/v1/sites/shop/schedule/pause | jq -c "{site, paused}"
+{"site":"shop","paused":true}
+$ curl -s -X POST -H "authorization: Bearer $TEAM" localhost:8080/v1/sites/blog/schedule/pause
+{"detail":"site 'blog' not found"}
+$ curl -s -H "authorization: Bearer $TEAM" localhost:8080/v1/csp/ingest
+{"detail":"the API key 'shop-team' is limited to some sites; this endpoint covers every site and needs a key that isn't"}
+$ curl -s -H "authorization: Bearer $OPS" localhost:8080/v1/schedules | jq -c "[.schedules[] | {site, paused}]"
+[{"site":"blog","paused":false},{"site":"shop","paused":true}]
+$ uv run sentinel keys list
+ops                      admin     active   sst_b3e915ce0825…  last used 2026-12-13T10:20:14.319327+00:00  all sites
+shop-team                operator  active   sst_7b2ce797664c…  last used 2026-12-13T10:20:14.023705+00:00  sites: shop
+```
+
+`sentinel keys scope shop-team --site shop --site blog` replaces its sites and
+`--all-sites` lifts the limit, both from the key's next request.
+
+Failed attempts are throttled per client address. With `SENTINEL_AUTH_FAILURE_BURST=5`,
+the sixth bad key in a row gets `429`, and so does a valid key from the same address until
+the bucket refills (4 attempts a minute by default):
+
+```console
+$ for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w "%{http_code} " -H "authorization: Bearer sst_000000000000_$(openssl rand -base64 32 | tr "+/" "-_" | tr -d =)" localhost:8080/v1/sites; done; echo
+401 401 401 401 401 429 
+$ curl -s -i -H "authorization: Bearer $OPS" localhost:8080/v1/sites | grep -iE "^(HTTP|retry-after)|detail"
+HTTP/1.1 429 Too Many Requests
+retry-after: 15
+{"detail":"too many failed API key attempts from this address; try again later"}
+$ curl -s localhost:8080/metrics | grep '^sentinel_auth_failures_total'
+sentinel_auth_failures_total{reason="forbidden"} 3.0
+sentinel_auth_failures_total{reason="unknown"} 5.0
+sentinel_auth_failures_total{reason="throttled"} 2.0
+```
+
+(A real run against PostgreSQL 16; the token is cut short.)
+
 ## API
 
 | Method | Path | Purpose |
@@ -1982,6 +2050,9 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_DEFAULT_SCAN_INTERVAL_HOURS` | `168` | Interval for sites that don't set one (1–168) |
 | `SENTINEL_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error` |
 | `SENTINEL_AUTH_MODE` | `api_key` | `api_key`: `/v1` needs a bearer key (`sentinel keys create`) and the key's name is the audit actor. `off`: no authentication, requests name their actor (local trials only) |
+| `SENTINEL_AUTH_FAILURE_BURST` | `20` | Failed API key attempts (malformed, unknown, revoked or expired) a client address may make before its requests get `429`, per API process; `0` turns the throttle off. Behind a proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to the proxy's address so the client's address is used |
+| `SENTINEL_AUTH_FAILURES_PER_MINUTE` | `4` | How fast a throttled address gets attempts back |
+| `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` | `10000` | Client addresses the throttle tracks at once |
 | `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
 | `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
 | `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
@@ -2132,7 +2203,7 @@ src/script_sentinel/
   ingest.py         ingest modes: buffered sink, queue sink, the effectively-once consumer,
                     message format, in-memory broker
   kafka.py          aiokafka publisher and subscriber (optional dependency)
-  ratelimit.py      per-site token bucket for the report collector
+  ratelimit.py      token buckets: per site for the collector, per address for failed keys
   csp_policy.py     CSP Level 3 as data: parsing, serializing, source matching, script and
                     resource checks, policy diffs and weaknesses
   csp_builder.py    the policy suggestion, the per-script comparison and the rollout
@@ -2150,8 +2221,8 @@ src/script_sentinel/
                     verification against the database, the Markdown report
   explain.py        plain-language explanations: the facts, the built-in explainer, the
                     OpenAI-compatible LLM client, storage
-  auth.py           API keys: issuing, revoking, checking, roles
-  api/auth.py       the per-route role dependencies and the actor rule
+  auth.py           API keys: issuing, revoking, checking, roles, site scopes
+  api/auth.py       the per-route role and site-scope checks, the throttle, the actor rule
   metrics.py        Prometheus metrics (bounded labels) and the ingest gauges
   telemetry.py      OpenTelemetry setup and the tracer the code uses
   netguard.py       the address guard: non-public address rules, a resolving network
@@ -2193,8 +2264,11 @@ knowing before you rely on it:
   export catch edits after the fact, but someone who can rewrite the database and every
   stored export can rewrite history. Webhook URLs and secrets are encrypted only when
   `SENTINEL_WEBHOOK_KEYS` is set, and a host that holds the keyring can still read them.
-- **Keys are bearer tokens** with roles but no per-site scope, and failed attempts are
-  counted, not rate-limited. The CSP rate limit is per API process.
+- **Keys are bearer tokens.** A leaked key works until it expires or is revoked, within its
+  role and sites. The failed-attempt throttle and the CSP rate limit are per API process,
+  and the throttle counts per address, so an attacker spread over many addresses gets
+  `SENTINEL_AUTH_FAILURE_BURST` tries from each (guessing a 256-bit secret is hopeless
+  anyway; the throttle is about load and noise).
 - **The address guard is opt-in outside Compose.** With it on, the headless browser's HTTP
   requests go through it, but a `<link rel=preconnect>` hint can still make Chromium open
   a TCP connection (no request is sent), and WebRTC isn't blocked; run the renderer on a
@@ -2206,9 +2280,9 @@ knowing before you rely on it:
   the fetcher's, and fetch from more than one network location.
 - **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
   instead of keeping the keyring in the environment.
-- **Scope keys to sites** and rate-limit failed authentication; add OIDC for people.
-- **A shared rate limit** for the CSP collector (PostgreSQL or Redis), so replicas share one
-  budget.
+- **OIDC for people**, so keys are left to machines.
+- **A shared store for the limits** (PostgreSQL or Redis), so replicas share one CSP budget
+  and one failed-attempt count per address.
 - **A small triage UI** over the API: the inventory, pending approvals, findings with their
   diffs, and the evidence report.
 

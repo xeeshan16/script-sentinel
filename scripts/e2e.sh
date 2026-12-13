@@ -152,4 +152,15 @@ wait_for 60 traced script-sentinel-worker scan
 wait_for 60 traced script-sentinel-worker webhook.deliver
 wait_for 60 traced script-sentinel 'POST%20/v1/sites/%7Bname%7D/scripts/%7Bscript_id%7D/approve'
 
+echo "--- 5. a key limited to one site"
+as "$admin" -f -X POST "$api/v1/sites" \
+  -d '{"name": "other", "allowed_origins": ["http://shop:8000"]}' >/dev/null
+scoped=$("${compose[@]}" exec -T api sentinel keys create e2e-demo-team --role operator \
+  --site demo --token-only | tr -d '\r')
+as "$scoped" "$api/v1/sites" | jq -e '[.sites[].name] == ["demo"]'
+as "$scoped" "$api/v1/alerts" | jq -e '.alerts | length >= 1 and all(.[]; .site == "demo")'
+test "$(code -H "authorization: Bearer $scoped" "$api/v1/sites/other")" = 404
+test "$(code -H "authorization: Bearer $scoped" "$api/v1/csp/ingest")" = 403
+as "$reader" "$api/v1/sites" | jq -e '[.sites[].name] == ["demo", "other"]'
+
 echo "e2e passed"

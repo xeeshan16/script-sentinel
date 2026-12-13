@@ -1572,3 +1572,65 @@ read-only database access handed them over.
   database can put back an older sealed URL of the same webhook.
 - No KMS yet (Vault Transit or a cloud KMS wrapping a data key); that's the item left in
   "What I'd do next".
+
+## Maintenance (2026-12-13): site-scoped API keys and a failed-attempt throttle
+
+From "What I'd do next": scope keys to sites and rate-limit failed authentication. Every
+key reached every site, so a team that owns one storefront needed a key that could also
+read (and, as an admin, change) every other one. And failed attempts were only counted in
+a metric: a client could send bad keys as fast as it liked, each costing a database
+lookup.
+
+**What changed**
+
+- `ratelimit.FailureThrottle`: a token bucket per client address that is only charged when
+  an attempt fails, checked before the key is looked up. Once an address has used up
+  `SENTINEL_AUTH_FAILURE_BURST` (default 20; 0 turns it off) it gets `429` with
+  `Retry-After` until `SENTINEL_AUTH_FAILURES_PER_MINUTE` (default 4) gives attempts back.
+  Malformed, unknown, revoked and expired keys count; a request without a key (a
+  misconfigured client) and a valid key without the role don't. It tracks at most
+  `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` addresses, dropping refilled buckets first and then
+  the longest idle, since an attacker can pick addresses from a large range. New
+  `throttled` reason on `sentinel_auth_failures_total`.
+- Site scopes: `api_keys.site_scoped` plus an `api_key_sites` join table (migration 0013).
+  A flag and not "no rows means every site", so a key whose sites are all deleted reaches
+  nothing; a re-created site of the same name has a new id and isn't reached either. The
+  downgrade revokes scoped keys before dropping the flag, since they would otherwise reach
+  every site.
+- Enforcement lives in the key dependency, which knows the route template:
+  `/v1/sites/{name}/…` is checked by name (another site is a `404` with the same body as a
+  missing one); the routes in `SITE_FILTERED` (the sites, schedules and alerts lists, and
+  scans and findings by id, including acknowledge/resolve/reopen and explain) filter or
+  check by the object's site in the handler, before anything changes; every other route
+  is `403` for a scoped key. So a new cross-site route is closed to scoped keys by default.
+  `outbox.list_events` takes `site_ids` so the alerts list filters in SQL.
+- CLI: `keys create --site` (repeatable), `keys scope NAME --site …` / `--all-sites`, and
+  `keys list`/`create`/`revoke` show the sites (`sites` in JSON: null for every site).
+- The e2e script adds a second site and a key scoped to the first, and checks the lists,
+  a `404` for the other site and a `403` for the ingest status.
+- README: two design bullets, the API walkthrough with real output, three settings, the
+  limitation line and "What I'd do next" (the item is done; what's left is OIDC for
+  people and a shared store for both limits). Threat model rows and hardening updated.
+
+**Checks**
+
+- A test walks every route that isn't under `/v1/sites/{name}` or in `SITE_FILTERED` and
+  calls it with a scoped admin key: all `403`. Another scans a second site through the API
+  and checks the scoped key gets `404` for its scan, finding and every action on them
+  (and that the finding stays open), filtered lists, and the new scope after
+  `set_key_sites`.
+- Locally on SQLite + PostgreSQL 16: 1,403 passed, 12 skipped (the headless-browser tests,
+  the Kafka broker test and one SQLite-only skip; rendering and Kafka are untouched). Every
+  new and changed module has 100% line and branch coverage; ruff, ruff format, strict mypy
+  and `uv build` are clean.
+- The README's console blocks are a real run against PostgreSQL 16 (`serve` with
+  `SENTINEL_AUTH_FAILURE_BURST=5`). Docker isn't available here, so the e2e change runs for
+  the first time in CI.
+
+**Known limitations**
+
+- Both limits are per API process; replicas don't share counts.
+- The throttle counts per address: many addresses get many tries (harmless against 256-bit
+  secrets, but still load). Behind a proxy it needs uvicorn's `FORWARDED_ALLOW_IPS`, or all
+  clients share the proxy's address and one noisy client throttles everyone.
+- Scopes are per site, not per page or script, and can only be set from the CLI.
