@@ -109,7 +109,7 @@ def test_key_scope_errors_exit_cleanly(url: str) -> None:
     assert _invoke("keys", "create", "team", "--site", "shop")[0] == 0
     for args in ((), ("--site", "shop", "--all-sites")):
         code, out = _invoke("keys", "scope", "team", *args)
-        assert (code, "pass one or more --site, or --all-sites" in out) == (2, True)
+        assert (code, out == "error: give one or more --site, or --all-sites\n") == (2, True)
     code, out = _invoke("keys", "scope", "ghost", "--all-sites")
     assert (code, "no API key named 'ghost'" in out) == (1, True)
 

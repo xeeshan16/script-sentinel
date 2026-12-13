@@ -3507,7 +3507,8 @@ def keys_scope(
     """Change which sites a key reaches: replace its sites with --site, or lift the limit
     with --all-sites. Applies from the key's next request."""
     if bool(site) == all_sites:
-        raise typer.BadParameter("pass one or more --site, or --all-sites")
+        typer.secho("error: give one or more --site, or --all-sites", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
 
     async def work(session: AsyncSession) -> dict[str, Any]:
         key = await auth.set_key_sites(session, name, None if all_sites else site)
