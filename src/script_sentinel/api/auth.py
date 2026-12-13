@@ -7,6 +7,12 @@ it that way.
 
 Keys are checked in their own short transaction, so noting ``last_used_at`` never depends
 on whether the request's own transaction commits.
+
+Failed attempts (a malformed, unknown, revoked or expired key) are counted per client
+address (see :class:`~script_sentinel.ratelimit.FailureThrottle`). Once an address has
+used up ``SENTINEL_AUTH_FAILURE_BURST``, its requests get ``429`` with ``Retry-After``
+before any key is looked up, so a flood of guesses costs no database queries. A request
+without any key is refused but not counted: that is a misconfigured client, not a guess.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from script_sentinel import auth
 from script_sentinel.config import Settings
 from script_sentinel.db.models import ApiKeyRole
 from script_sentinel.metrics import AUTH_FAILURES
+from script_sentinel.ratelimit import FailureThrottle, retry_after
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,8 +75,25 @@ def _bearer(request: Request) -> str:
         raise _refuse("missing", "this endpoint needs an API key: 'Authorization: Bearer <key>'")
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
-        raise _refuse("malformed", "use 'Authorization: Bearer <key>'")
+        raise auth.AuthError("malformed", "use 'Authorization: Bearer <key>'")
     return token.strip()
+
+
+def client_address(request: Request) -> str:
+    """The address failures are counted against (the proxy's, unless uvicorn trusts it)."""
+    return request.client.host if request.client else "unknown"
+
+
+def _throttled(throttle: FailureThrottle, address: str) -> HTTPException | None:
+    wait = throttle.wait(address)
+    if not wait:
+        return None
+    AUTH_FAILURES.labels("throttled").inc()
+    return HTTPException(
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        "too many failed API key attempts from this address; try again later",
+        headers={"Retry-After": retry_after(wait)},
+    )
 
 
 # Declares the scheme in the OpenAPI document (the docs get an "Authorize" button); the
@@ -85,12 +109,18 @@ def require(
         settings: Settings = request.app.state.settings
         if settings.auth_mode == "off":
             return Principal(None, ApiKeyRole.ADMIN)
-        token = _bearer(request)
+        throttle: FailureThrottle | None = request.app.state.auth_throttle
+        address = client_address(request)
+        if throttle is not None and (refused := _throttled(throttle, address)) is not None:
+            raise refused
         try:
+            token = _bearer(request)
             async with request.app.state.sessionmaker() as session, session.begin():
                 key = await auth.authenticate(session, token)
                 name, role = key.name, key.role
         except auth.AuthError as exc:
+            if throttle is not None:
+                throttle.fail(address)
             raise _refuse(exc.reason, str(exc)) from exc
         if not auth.allows(role, needed):
             AUTH_FAILURES.labels("forbidden").inc()

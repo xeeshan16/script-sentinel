@@ -276,3 +276,55 @@ def test_a_used_key_shows_when_it_was_last_used(
             await engine.dispose()
 
     assert asyncio.run(used()) == {"admin": False, "operator": False, "reader": True}
+
+
+def test_repeated_failures_from_one_address_are_throttled(
+    database_url: str, tokens: dict[str, str]
+) -> None:
+    settings = Settings(
+        database_url=database_url,
+        auth_mode="api_key",
+        auth_failure_burst=3,
+        auth_failures_per_minute=0.001,
+    )
+    bad = {"Authorization": f"Bearer sst_{'0' * 12}_{'a' * 43}"}
+    with TestClient(create_app(settings)) as client:
+        # A request without a key is a misconfigured client, not a guess: not counted.
+        for _ in range(5):
+            assert client.get("/v1/sites").status_code == 401
+        for header in (bad, {"Authorization": "Basic x"}, bad):
+            assert client.get("/v1/sites", headers=header).status_code == 401
+        throttled = _failures("throttled")
+        unknown = _failures("unknown")
+        response = client.get("/v1/sites", headers=bad)
+        assert response.status_code == 429
+        assert response.json()["detail"].startswith("too many failed API key attempts")
+        assert int(response.headers["retry-after"]) > 0
+        # Refused before the key is looked up, so a working key from there waits too.
+        assert client.get("/v1/sites", headers=_bearer(tokens["reader"])).status_code == 429
+        assert (_failures("throttled"), _failures("unknown")) == (throttled + 2, unknown)
+
+    # Another address is unaffected (TestClient lets the client address be set).
+    with TestClient(create_app(settings), client=("203.0.113.9", 50000)) as other:
+        assert other.get("/v1/sites", headers=_bearer(tokens["reader"])).status_code == 200
+
+
+def test_the_throttle_can_be_turned_off(database_url: str) -> None:
+    settings = Settings(database_url=database_url, auth_mode="api_key", auth_failure_burst=0)
+    bad = {"Authorization": f"Bearer sst_{'0' * 12}_{'a' * 43}"}
+    with TestClient(create_app(settings)) as client:
+        assert client.app.state.auth_throttle is None  # type: ignore[attr-defined]
+        assert all(client.get("/v1/sites", headers=bad).status_code == 401 for _ in range(30))
+
+
+def test_a_valid_key_never_charges_the_throttle(
+    secured: TestClient, tokens: dict[str, str]
+) -> None:
+    for _ in range(40):
+        assert secured.get("/v1/sites", headers=_bearer(tokens["reader"])).status_code == 200
+    # A key without the role is refused (403) but is not a failed attempt either.
+    for _ in range(25):
+        assert (
+            secured.post("/v1/sites", json={}, headers=_bearer(tokens["reader"])).status_code == 403
+        )
+    assert len(secured.app.state.auth_throttle) == 0  # type: ignore[attr-defined]

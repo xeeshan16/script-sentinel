@@ -45,8 +45,9 @@ HTTP_DURATION = Histogram(
 )
 AUTH_FAILURES = Counter(
     "sentinel_auth_failures",
-    "Requests refused by API key checks: missing, malformed, unknown, revoked, expired "
-    "or forbidden (a valid key without the role).",
+    "Requests refused by API key checks: missing, malformed, unknown, revoked, expired, "
+    "forbidden (a valid key without the role), or throttled (too many failed "
+    "attempts from the client's address).",
     ["reason"],
 )
 SCANS = Counter(

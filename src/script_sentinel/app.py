@@ -27,7 +27,7 @@ from script_sentinel.explain import Explainer
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
 from script_sentinel.metrics import INGEST, exposition
-from script_sentinel.ratelimit import RateLimiter
+from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
 
@@ -134,6 +134,15 @@ def create_app(
     app.state.evidence_signer = evidence_signer
     app.state.webhook_keyring = webhook_keyring
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
+    app.state.auth_throttle = (
+        FailureThrottle(
+            settings.auth_failures_per_minute / 60,
+            settings.auth_failure_burst,
+            max_keys=settings.auth_failure_max_clients,
+        )
+        if settings.auth_failure_burst
+        else None
+    )
 
     @app.exception_handler(SiteError)
     async def _site_error(_request: Request, exc: SiteError) -> JSONResponse:

@@ -52,6 +52,27 @@ class Settings(BaseSettings):
         "audit trail's actor is the key's name. off: no authentication, and changes name "
         "their actor in the request (only for local trials).",
     )
+    auth_failure_burst: int = Field(
+        default=20,
+        ge=0,
+        le=100_000,
+        description="Failed API key attempts (malformed, unknown, revoked or expired keys) a "
+        "client address may make before its requests are refused with 429, per API process; "
+        "0 turns the throttle off. Behind a proxy, set uvicorn's FORWARDED_ALLOW_IPS so the "
+        "address is the client's, not the proxy's.",
+    )
+    auth_failures_per_minute: float = Field(
+        default=4.0,
+        gt=0,
+        le=100_000,
+        description="How fast a throttled address gets failed attempts back.",
+    )
+    auth_failure_max_clients: int = Field(
+        default=10_000,
+        ge=1,
+        le=10_000_000,
+        description="Client addresses the failure throttle tracks at once (bounds memory).",
+    )
     metrics_enabled: bool = Field(
         default=True, description="Serve Prometheus metrics at /metrics on the API."
     )
