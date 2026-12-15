@@ -26,6 +26,7 @@ from script_sentinel.db import make_engine, make_sessionmaker
 from script_sentinel.explain import Explainer
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
+from script_sentinel.limitstore import SharedBuckets, SharedFailureThrottle, SharedRateLimiter
 from script_sentinel.metrics import INGEST, exposition
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
@@ -68,6 +69,24 @@ def make_sink(
     return None
 
 
+def share_limits(app: FastAPI, settings: Settings, buckets: SharedBuckets) -> None:
+    """Replace the app's in-process limits with ones shared through ``buckets``."""
+    app.state.csp_limiter = SharedRateLimiter(
+        buckets,
+        settings.csp_reports_per_minute / 60,
+        settings.csp_burst,
+        lease=min(settings.csp_limit_lease, settings.csp_burst),
+    )
+    if settings.auth_failure_burst:
+        app.state.auth_throttle = SharedFailureThrottle(
+            buckets,
+            settings.auth_failures_per_minute / 60,
+            settings.auth_failure_burst,
+            sync_seconds=settings.limit_sync_seconds,
+            max_keys=settings.auth_failure_max_clients,
+        )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -95,6 +114,8 @@ def create_app(
         engine = make_engine(settings.database_url, pool_pre_ping=True)
         app.state.engine = engine
         app.state.sessionmaker = make_sessionmaker(engine)
+        if settings.limit_store == "database":
+            share_limits(app, settings, SharedBuckets(app.state.sessionmaker))
         sink = make_sink(settings, app.state.sessionmaker, publisher=publisher)
         app.state.csp_sink = sink
         try:

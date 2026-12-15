@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from typer.testing import CliRunner
 
 from script_sentinel import limitstore
+from script_sentinel.app import create_app
+from script_sentinel.cli import app
+from script_sentinel.config import Settings
 from script_sentinel.db import make_engine, make_sessionmaker
 from script_sentinel.limitstore import (
     SharedBuckets,
     SharedFailureThrottle,
     SharedRateLimiter,
 )
+from script_sentinel.worker import build_worker
 
 
 class Clock:
@@ -375,3 +382,133 @@ async def test_invalid_shared_throttles(
             max_keys=max_keys,
             sync_seconds=sync,
         )
+
+
+# --- Wiring: the API, the worker and the CLI ----------------------------------------------
+
+
+def _csp_report() -> dict[str, Any]:
+    return {
+        "type": "csp-violation",
+        "body": {
+            "documentURL": "https://shop.example.com/",
+            "effectiveDirective": "img-src",
+            "blockedURL": "https://pixel.test/p.gif",
+            "disposition": "enforce",
+        },
+    }
+
+
+def test_api_replicas_share_the_csp_budget(database_url: str) -> None:
+    settings = Settings(
+        database_url=database_url,
+        limit_store="database",
+        csp_reports_per_minute=1,  # nothing refills during the test
+        csp_burst=5,
+        csp_max_reports_per_request=5,
+        csp_limit_lease=50,  # capped at the burst
+    )
+    first, second = create_app(settings), create_app(settings)
+    body = json.dumps([_csp_report()])
+    headers = {"content-type": "application/reports+json"}
+    with TestClient(first) as one, TestClient(second) as two:
+        assert isinstance(one.app.state.csp_limiter, SharedRateLimiter)  # type: ignore[attr-defined]
+        assert one.app.state.csp_limiter.lease == 5  # type: ignore[attr-defined]
+        site = {"name": "shop", "allowed_origins": ["https://shop.example.com"]}
+        assert one.post("/v1/sites", json=site).status_code == 201
+        # The first replica leases the whole burst on its first report...
+        assert one.post("/v1/reports/csp/shop", content=body, headers=headers).status_code == 202
+        refused = two.post("/v1/reports/csp/shop", content=body, headers=headers)
+        assert refused.status_code == 429
+        assert int(refused.headers["retry-after"]) > 0
+        # ...and spends it without going back to the database.
+        codes = [
+            one.post("/v1/reports/csp/shop", content=body, headers=headers).status_code
+            for _ in range(5)
+        ]
+        assert codes == [202] * 4 + [429]
+
+
+def test_api_replicas_share_the_failed_key_throttle(database_url: str) -> None:
+    settings = Settings(
+        database_url=database_url,
+        auth_mode="api_key",
+        auth_failure_burst=3,
+        limit_store="database",
+        limit_sync_seconds=0,
+    )
+    bad = {"Authorization": f"Bearer sst_{'0' * 12}_{'a' * 43}"}
+    with TestClient(create_app(settings)) as one, TestClient(create_app(settings)) as two:
+        assert isinstance(one.app.state.auth_throttle, SharedFailureThrottle)  # type: ignore[attr-defined]
+        assert [one.get("/v1/sites", headers=bad).status_code for _ in range(2)] == [401, 401]
+        assert two.get("/v1/sites", headers=bad).status_code == 401
+        assert one.get("/v1/sites", headers=bad).status_code == 429
+        assert two.get("/v1/sites", headers=bad).status_code == 429
+    off = Settings(
+        database_url=database_url, auth_mode="api_key", auth_failure_burst=0, limit_store="database"
+    )
+    with TestClient(create_app(off)) as client:
+        assert client.app.state.auth_throttle is None  # type: ignore[attr-defined]
+
+
+async def test_the_worker_prunes_full_buckets(database_url: str) -> None:
+    engine = make_engine(database_url)
+    try:
+        # A bucket timed in 1970 has long been full again.
+        past = SharedBuckets(make_sessionmaker(engine), clock=lambda: 0.0)
+        await past.charge("auth", "10.0.0.1", rate=1.0, burst=2)
+        default = build_worker(Settings(database_url=database_url), engine)
+        assert default.limit_buckets is None
+        assert "limits_pruned" not in (await default.tick()).to_dict()
+        await default.aclose()
+        worker = build_worker(Settings(database_url=database_url, limit_store="database"), engine)
+        assert (await worker.tick()).to_dict()["limits_pruned"] == 1
+        assert (await worker.tick()).limits_pruned == 0
+        await worker.aclose()
+    finally:
+        await engine.dispose()
+
+
+def test_the_limits_commands(sqlite_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SENTINEL_DATABASE_URL", sqlite_url)
+    runner = CliRunner()
+
+    def invoke(*args: str) -> tuple[int, str]:
+        result = runner.invoke(app, ["limits", *args])
+        return result.exit_code, result.output
+
+    assert invoke("list") == (0, "every bucket is full\n")
+
+    async def fill() -> None:
+        engine = make_engine(sqlite_url)
+        try:
+            buckets = SharedBuckets(make_sessionmaker(engine))
+            await buckets.charge("auth", "203.0.113.7", rate=0.001, burst=2)  # ~1000 s
+            await buckets.take("csp", "shop", need=1, want=1, rate=0.01, burst=5)  # ~100 s
+        finally:
+            await engine.dispose()
+
+    asyncio.run(fill())
+    code, out = invoke("list")
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].startswith("auth  203.0.113.7  full in 1000s") or lines[0].startswith(
+        "auth  203.0.113.7  full in 999s"
+    )
+    assert lines[1].startswith("csp   shop         full in 10")
+    code, out = invoke("list", "--scope", "csp", "--json")
+    assert code == 0
+    (row,) = json.loads(out)
+    assert (row["scope"], row["key"]) == ("csp", "shop")
+    assert 99 < row["full_in_seconds"] <= 100
+    assert invoke("clear", "auth", "203.0.113.7") == (
+        0,
+        "refilled the auth bucket for '203.0.113.7'\n",
+    )
+    assert invoke("clear", "auth", "203.0.113.7") == (
+        0,
+        "the auth bucket for '203.0.113.7' is already full\n",
+    )
+    assert invoke("prune") == (0, "deleted 0 full buckets\n")
+    assert invoke("prune", "--json") == (0, '{"deleted": 0}\n')
+    assert invoke("clear", "nope", "x")[0] == 2

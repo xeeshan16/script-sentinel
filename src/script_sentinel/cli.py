@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import getpass
 import json
+import math
 import signal as os_signal
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -28,6 +30,7 @@ from script_sentinel import (
     explain,
     findings,
     heuristics,
+    limitstore,
     outbox,
     scanner,
     schedule,
@@ -3539,3 +3542,90 @@ def keys_revoke(
         typer.echo(json.dumps(out, indent=2))
     else:
         typer.echo(f"revoked key {out['name']!r} at {out['revoked_at']}")
+
+
+# --- Shared rate limits -------------------------------------------------------------------
+
+limits_app = typer.Typer(
+    help="Inspect the rate limit buckets the API's replicas share (SENTINEL_LIMIT_STORE=database).",
+    no_args_is_help=True,
+)
+app.add_typer(limits_app, name="limits")
+
+
+class LimitScope(enum.StrEnum):
+    CSP = limitstore.CSP_SCOPE
+    AUTH = limitstore.AUTH_SCOPE
+
+
+@limits_app.command("list")
+def limits_list(
+    scope: Annotated[
+        LimitScope | None,
+        typer.Option(help="csp: sites' report budgets. auth: client addresses' failed keys."),
+    ] = None,
+    as_json: JsonOutput = False,
+    url: DatabaseURL = None,
+) -> None:
+    """List the buckets that aren't full, the ones furthest from full first.
+
+    An auth bucket is an address that has failed API keys recently; a csp bucket is a
+    site that has sent reports recently (replicas lease its tokens in batches).
+    """
+
+    async def work(session: AsyncSession) -> list[limitstore.BucketState]:
+        return await limitstore.list_buckets(session, scope=scope.value if scope else None)
+
+    rows = _run(url, work)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                [
+                    {"scope": r.scope, "key": r.key, "full_in_seconds": round(r.full_in_seconds, 3)}
+                    for r in rows
+                ],
+                indent=2,
+            )
+        )
+        return
+    if not rows:
+        typer.echo("every bucket is full")
+        return
+    width = max(len(r.key) for r in rows)
+    for r in rows:
+        typer.echo(f"{r.scope:<4}  {r.key:<{width}}  full in {math.ceil(r.full_in_seconds)}s")
+
+
+@limits_app.command("clear")
+def limits_clear(
+    scope: Annotated[LimitScope, typer.Argument(help="csp or auth.")],
+    key: Annotated[str, typer.Argument(help="The site name (csp) or client address (auth).")],
+    url: DatabaseURL = None,
+) -> None:
+    """Refill one bucket, e.g. to let an address you've fixed try its key again now.
+
+    Replicas notice within SENTINEL_LIMIT_SYNC_SECONDS. Tokens a replica already leased
+    from a csp bucket stay with it.
+    """
+
+    async def work(session: AsyncSession) -> bool:
+        return await limitstore.clear(session, scope.value, key)
+
+    if _run(url, work):
+        typer.echo(f"refilled the {scope.value} bucket for {key!r}")
+    else:
+        typer.echo(f"the {scope.value} bucket for {key!r} is already full")
+
+
+@limits_app.command("prune")
+def limits_prune(as_json: JsonOutput = False, url: DatabaseURL = None) -> None:
+    """Delete the buckets that are full again (the worker does this on every tick)."""
+
+    async def work(session: AsyncSession) -> int:
+        return await limitstore.prune(session)
+
+    deleted = _run(url, work)
+    if as_json:
+        typer.echo(json.dumps({"deleted": deleted}))
+    else:
+        typer.echo(f"deleted {deleted} full bucket{'s' if deleted != 1 else ''}")

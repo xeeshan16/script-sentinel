@@ -57,9 +57,9 @@ class Settings(BaseSettings):
         ge=0,
         le=100_000,
         description="Failed API key attempts (malformed, unknown, revoked or expired keys) a "
-        "client address may make before its requests are refused with 429, per API process; "
-        "0 turns the throttle off. Behind a proxy, set uvicorn's FORWARDED_ALLOW_IPS so the "
-        "address is the client's, not the proxy's.",
+        "client address may make before its requests are refused with 429 (per API process, "
+        "unless SENTINEL_LIMIT_STORE=database); 0 turns the throttle off. Behind a proxy, "
+        "set uvicorn's FORWARDED_ALLOW_IPS so the address is the client's, not the proxy's.",
     )
     auth_failures_per_minute: float = Field(
         default=4.0,
@@ -72,6 +72,21 @@ class Settings(BaseSettings):
         ge=1,
         le=10_000_000,
         description="Client addresses the failure throttle tracks at once (bounds memory).",
+    )
+    limit_store: Literal["memory", "database"] = Field(
+        default="memory",
+        description="Where the CSP report budget and the failed API key throttle keep their "
+        "counts. memory: each API process its own. database: shared by every replica "
+        "through the database (meant for PostgreSQL), falling back to the process's own "
+        "count while the database can't be reached.",
+    )
+    limit_sync_seconds: float = Field(
+        default=1.0,
+        ge=0,
+        le=60,
+        description="With the database store: how long a replica reuses what it last read "
+        "or wrote for a client address before reading it again (0 reads on every request). "
+        "Failures on other replicas show up within this long.",
     )
     metrics_enabled: bool = Field(
         default=True, description="Serve Prometheus metrics at /metrics on the API."
@@ -144,13 +159,22 @@ class Settings(BaseSettings):
         default=600,
         ge=1,
         le=1_000_000,
-        description="Sustained CSP reports accepted per site per minute (per API process).",
+        description="Sustained CSP reports accepted per site per minute (per API process, "
+        "unless SENTINEL_LIMIT_STORE=database).",
     )
     csp_burst: int = Field(
         default=300,
         ge=1,
         le=1_000_000,
         description="Reports a site may send at once before the rate limit applies.",
+    )
+    csp_limit_lease: int = Field(
+        default=10,
+        ge=1,
+        le=1_000_000,
+        description="With the database store: tokens a replica takes from a site's shared "
+        "budget at a time, so it goes to the database about once per this many reports. "
+        "At most this many per site per replica sit unspent. Capped at the burst.",
     )
     csp_max_groups_per_site: int = Field(
         default=10_000,

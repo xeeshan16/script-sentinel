@@ -11,6 +11,8 @@ Each tick:
    transaction of its own.
 2. **Deliveries.** Posts the webhook deliveries that are due (see
    :mod:`script_sentinel.webhooks`).
+3. **Rate limit buckets.** With ``SENTINEL_LIMIT_STORE=database``, deletes the API's shared
+   rate limit buckets that are full again (see :mod:`script_sentinel.limitstore`).
 
 Any number of workers can share a PostgreSQL database: advisory locks keep two from
 scanning one site, and ``SKIP LOCKED`` keeps two from claiming one delivery.
@@ -37,6 +39,7 @@ from script_sentinel.config import Settings
 from script_sentinel.db import make_sessionmaker
 from script_sentinel.db.models import PageSnapshot, Scan, ScanStatus, ScanTrigger, Site, utcnow
 from script_sentinel.fetch import PageFetcher
+from script_sentinel.limitstore import SharedBuckets
 from script_sentinel.metrics import WORKER_TICKS
 from script_sentinel.render import Renderer
 from script_sentinel.sites import SiteError
@@ -71,12 +74,17 @@ class ScanRun:
 class TickStats:
     scans: list[ScanRun] = field(default_factory=list)
     deliveries: DispatchStats = field(default_factory=DispatchStats)
+    # Full rate limit buckets deleted (None unless the limits are kept in the database).
+    limits_pruned: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "scans": [run.to_dict() for run in self.scans],
             "deliveries": self.deliveries.to_dict(),
         }
+        if self.limits_pruned is not None:
+            out["limits_pruned"] = self.limits_pruned
+        return out
 
 
 async def _failure_reason(session: AsyncSession, scan: Scan) -> str:
@@ -125,6 +133,8 @@ class Worker:
         self.owns_sender = False
         # Shared by the worker's scans and closed with it (see build_worker).
         self.renderer: Renderer | None = None
+        # The API's shared rate limits, whose full buckets each tick deletes.
+        self.limit_buckets: SharedBuckets | None = None
 
     async def aclose(self) -> None:
         sender = self.dispatcher.sender
@@ -215,6 +225,8 @@ class Worker:
         stats = TickStats()
         stats.scans = await self.scan_due()
         stats.deliveries = await self.dispatcher.drain(limit=self._delivery_batch)
+        if self.limit_buckets is not None:
+            stats.limits_pruned = await self.limit_buckets.prune()
         for run in stats.scans:
             if run.outcome != "skipped":
                 log.info(
@@ -295,4 +307,6 @@ def build_worker(
     )
     worker.owns_sender = owned
     worker.renderer = renderer if renderer is not None else settings.make_renderer()
+    if settings.limit_store == "database":
+        worker.limit_buckets = SharedBuckets(sessionmaker)
     return worker
