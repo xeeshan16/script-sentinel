@@ -110,7 +110,7 @@ page HTML, script bodies, webhook responses and model output.
 
 | Threat | Mitigation | What's left |
 | --- | --- | --- |
-| Flooding the collector | Body caps (declared and while streaming), no compressed bodies, a per-request batch cap, a per-site token bucket charged per report before anything is parsed further, a per-site group cap, bounded buffers with `503` and `Retry-After` | The rate limit is per API process; several replicas each allow their share |
+| Flooding the collector | Body caps (declared and while streaming), no compressed bodies, a per-request batch cap, a per-site token bucket charged per report before anything is parsed further, a per-site group cap, bounded buffers with `503` and `Retry-After` | The rate limit is per API process unless `SENTINEL_LIMIT_STORE=database`; shared, the replicas never accept more than the limit together, and an unreachable database drops each back to its own count |
 | Forged reports to hide or invent problems | Reports about documents off the site's origins are dropped; CORS preflights succeed only for the site's own origins; reports are grouped, so a flood shows up as counts | Anyone can post plausible reports about a site's own pages. Counts are signals, not evidence, and evidence exports don't depend on them |
 | Personal data in reports | Queries, fragments and credentials are stripped from every URL, `data:` and `blob:` keep only the scheme, samples are capped, referrers and user agents are never stored | The page path itself is kept |
 
@@ -118,7 +118,7 @@ page HTML, script bodies, webhook responses and model output.
 
 | Threat | Mitigation | What's left |
 | --- | --- | --- |
-| Guessing or stealing keys from the database | 256-bit random secrets; only a SHA-256 of the token is stored, compared in constant time (an unknown prefix is compared against a dummy); failed attempts are throttled per client address, and a throttled address gets `429` before any key is looked up | Keys are bearer tokens: a leaked key works until it expires or is revoked. The throttle is per API process and per address, so many addresses get many tries (harmless against 256-bit secrets, but they still cost requests); behind a proxy it needs `FORWARDED_ALLOW_IPS`, or every client shares the proxy's address |
+| Guessing or stealing keys from the database | 256-bit random secrets; only a SHA-256 of the token is stored, compared in constant time (an unknown prefix is compared against a dummy); failed attempts are throttled per client address, and a throttled address gets `429` before any key is looked up | Keys are bearer tokens: a leaked key works until it expires or is revoked. The throttle is per API process unless `SENTINEL_LIMIT_STORE=database` (shared, each replica may allow one extra attempt per `SENTINEL_LIMIT_SYNC_SECONDS`), and per address, so many addresses get many tries (harmless against 256-bit secrets, but they still cost requests); behind a proxy it needs `FORWARDED_ALLOW_IPS`, or every client shares the proxy's address |
 | A key used beyond its purpose | Three roles, checked per route; a test walks every route so a new one can't ship without a role; keys can be limited to sites, and then another site (or a scan or finding of one) answers `404` like a missing one, lists show only the key's sites, and cross-site endpoints answer `403` unless explicitly made site-aware; a key whose sites are deleted reaches nothing; keys can only be created from the CLI, so no API key can mint another | Scopes are per site, not per page or per script; an unscoped key still sees every site. Downgrading past migration 0013 revokes scoped keys rather than widening them |
 | Writing someone else's name into the audit trail | The actor is the key's name; naming anyone else is a `422` | With `SENTINEL_AUTH_MODE=off` requests name their actor; the server warns when it starts that way |
 | Editing history in the database | The audit trail is hash-chained per site, and `audit verify` finds the first edited, removed or reordered event; evidence exports carry the head hash, and `evidence verify --against-db` finds a trail that was rebuilt or cut short since; exports can be signed with an Ed25519 key that never touches the database, and `evidence verify --public-key` refuses unsigned copies and copies signed by any other key | Unsigned exports can still be rebuilt by someone who can rewrite the database and every stored export. A signing key on the API host is only as safe as that host: whoever controls it can sign a rebuilt export, so sign from a separate machine or job when the API's operators are among those you guard against. There is no timestamping or transparency log, so a stolen key can sign back-dated exports; rotate it and have assessors note which key ids they accept |
@@ -140,7 +140,8 @@ Evidence exports never include webhook URLs or secrets.
 - Keep `SENTINEL_AUTH_MODE=api_key`. Give each client its own key with the smallest role,
   only the sites it needs (`--site`) and an expiry; revoke keys you no longer use. Behind a
   reverse proxy, set `FORWARDED_ALLOW_IPS` so the failed-attempt throttle sees client
-  addresses.
+  addresses. With more than one API replica, set `SENTINEL_LIMIT_STORE=database` so the
+  throttle and the CSP rate limit count once for all of them.
 - Change the database password, keep PostgreSQL off the public network, and back up the
   database and the evidence exports to different places.
 - Put the API behind TLS. Only the CSP collector needs to be reachable from the internet;

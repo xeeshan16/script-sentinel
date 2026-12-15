@@ -120,15 +120,15 @@ alerted anyone (`warn`).
 | Change review | Every scan compares each script with what it served last time; a changed body (including going back to an old one) or a script new to an already-scanned page becomes a finding with a severity: a token diff that ignores comments and whitespace and stays fast on minified bundles, size and entropy deltas, and the hosts and URLs the new code references; inline blocks are matched by content, so inserting one doesn't shift the others | ✅ day 5 |
 | Findings | Open, acknowledged or resolved (with a note), each step in the audit trail; `scan run --fail-on SEVERITY` gates a pipeline; `scripts diff` compares any two versions | ✅ day 5 |
 | Skimmer heuristics | Exfiltration sinks (`sendBeacon`, `fetch`, XHR, image pixels, WebSockets, `$.ajax`) and where they send, card-field and form-input collection, cookies and storage, wallet addresses and clipboard swaps, `eval` on decoded text, packers and `_0x` names, injected scripts; literals decoded (`atob`, `fromCharCode`, reversed strings) and joined before the rules run, so hidden hosts count. Verdicts combine signals and only count what a change added; a page's first scan reports a skimmer instead of baselining it; `sentinel inspect FILE` runs offline. Tested on a synthetic corpus of skimmers and benign look-alikes | ✅ day 6 |
-| CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report, CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
+| CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report (per process, or shared by every replica through the database), CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
 | Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal` | ✅ day 10, encryption at rest in maintenance |
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly | ✅ day 11 |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
-| API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429`. The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes and the throttle: maintenance) |
-| Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
+| API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429` (per process, or across replicas). The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes, the throttle and shared limits: maintenance) |
+| Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks, shared-limit fallbacks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
 
@@ -639,6 +639,21 @@ erDiagram
   working key is never slowed down until its address starts failing. At most
   `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` addresses are tracked: refilled buckets are dropped
   first, then the longest idle.
+- **Limits that hold across replicas, without a query per request.** By default each API
+  process keeps its own buckets, so three replicas allow three times the limit.
+  `SENTINEL_LIMIT_STORE=database` moves both limits into one `rate_limit_buckets` table,
+  timed by the database's clock so replicas with drifting clocks still agree. The two limits
+  use it differently. The CSP collector *leases* tokens from a site's bucket
+  (`SENTINEL_CSP_LIMIT_LEASE` at a time, under a row lock) and spends them locally. That's
+  about one round trip per lease instead of one per report, and because tokens leave the
+  shared bucket before they're spent, the replicas together never accept more than the
+  limit. The failed-key throttle writes each failure through (it already cost a key
+  lookup) and reuses its last read of an address for `SENTINEL_LIMIT_SYNC_SECONDS`. So
+  neither a working client nor a flood of bad keys costs more than one primary-key read per
+  second per replica. If the database can't be reached, each replica falls back to its own
+  in-process count (a log line and `sentinel_limit_store_errors_total`), so an outage
+  weakens the limits to the default instead of switching them off. A bucket's row only
+  exists while it isn't full; the worker deletes the rest on each tick.
 - **Metrics that can't explode or leak.** Requests are labelled by route template
   (`/v1/sites/{name}`), unknown methods become `OTHER`, unmatched paths `unmatched`. Scan,
   finding, report and delivery counters are incremented where the work happens, so the
@@ -1974,6 +1989,46 @@ sentinel_auth_failures_total{reason="throttled"} 2.0
 
 (A real run against PostgreSQL 16; the token is cut short.)
 
+#### Share the limits between replicas
+
+Both limits are per API process by default. Two replicas on ports 8081 and 8082, with a
+CSP burst of 10 reports (`SENTINEL_CSP_BURST=10`, `SENTINEL_CSP_REPORTS_PER_MINUTE=6`) and
+`SENTINEL_AUTH_FAILURE_BURST=5`, each allow the whole budget:
+
+```console
+$ for i in $(seq 12); do port=$((8081 + i % 2)); curl -s -o /dev/null -w "$port:%{http_code} " -H "content-type: application/csp-report" --data-binary @examples/csp-reports/report-uri.json localhost:$port/v1/reports/csp/shop; done; echo
+8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 
+$ for i in 1 2 3 4 5 6 7; do port=$((8081 + i % 2)); curl -s -o /dev/null -w "$port:%{http_code} " -H "authorization: Bearer sst_000000000000_$(openssl rand -base64 32 | tr "+/" "-_" | tr -d =)" localhost:$port/v1/sites; done; echo
+8082:401 8081:401 8082:401 8081:401 8082:401 8081:401 8082:401 
+```
+
+The same two replicas with `SENTINEL_LIMIT_STORE=database` (and `SENTINEL_CSP_LIMIT_LEASE=2`)
+share one budget. Ten reports are accepted between them. The address is throttled after
+the fifth failure plus one: 8081's last view of the bucket (one attempt left, from its own
+previous failure) was under a second old, so it allowed one more. That one extra attempt per
+replica per `SENTINEL_LIMIT_SYNC_SECONDS` is the price of not reading the database on every
+request. `sentinel limits` shows the buckets and refills one:
+
+```console
+$ for i in $(seq 12); do port=$((8081 + i % 2)); curl -s -o /dev/null -w "$port:%{http_code} " -H "content-type: application/csp-report" --data-binary @examples/csp-reports/report-uri.json localhost:$port/v1/reports/csp/shop; done; echo
+8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 8082:202 8081:202 8082:202 8081:429 8082:202 8081:429 
+$ for i in 1 2 3 4 5 6 7; do port=$((8081 + i % 2)); curl -s -o /dev/null -w "$port:%{http_code} " -H "authorization: Bearer sst_000000000000_$(openssl rand -base64 32 | tr "+/" "-_" | tr -d =)" localhost:$port/v1/sites; done; echo
+8082:401 8081:401 8082:401 8081:401 8082:401 8081:401 8082:429 
+$ curl -s -o /dev/null -w "%{http_code}\n" -H "authorization: Bearer $OPS" localhost:8081/v1/sites
+429
+$ uv run sentinel limits list
+csp   shop       full in 99s
+auth  127.0.0.1  full in 75s
+$ uv run sentinel limits clear auth 127.0.0.1 && sleep 1
+refilled the auth bucket for '127.0.0.1'
+$ curl -s -o /dev/null -w "%{http_code}\n" -H "authorization: Bearer $OPS" localhost:8082/v1/sites
+200
+```
+
+8082 accepted the eleventh report because it still held a leased token; 8081 found the
+shared bucket empty. (Real runs against PostgreSQL 16.) The worker deletes full buckets on
+each tick, and `sentinel limits prune` does it by hand.
+
 ## API
 
 | Method | Path | Purpose |
@@ -2050,9 +2105,11 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_DEFAULT_SCAN_INTERVAL_HOURS` | `168` | Interval for sites that don't set one (1–168) |
 | `SENTINEL_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error` |
 | `SENTINEL_AUTH_MODE` | `api_key` | `api_key`: `/v1` needs a bearer key (`sentinel keys create`) and the key's name is the audit actor. `off`: no authentication, requests name their actor (local trials only) |
-| `SENTINEL_AUTH_FAILURE_BURST` | `20` | Failed API key attempts (malformed, unknown, revoked or expired) a client address may make before its requests get `429`, per API process; `0` turns the throttle off. Behind a proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to the proxy's address so the client's address is used |
+| `SENTINEL_AUTH_FAILURE_BURST` | `20` | Failed API key attempts (malformed, unknown, revoked or expired) a client address may make before its requests get `429`, per API process unless the limits are shared; `0` turns the throttle off. Behind a proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to the proxy's address so the client's address is used |
 | `SENTINEL_AUTH_FAILURES_PER_MINUTE` | `4` | How fast a throttled address gets attempts back |
 | `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` | `10000` | Client addresses the throttle tracks at once |
+| `SENTINEL_LIMIT_STORE` | `memory` | Where the CSP rate limit and the failed-key throttle count: `memory` (each API process its own) or `database` (one count shared by every replica, meant for PostgreSQL; each replica falls back to its own count while the database is unreachable) |
+| `SENTINEL_LIMIT_SYNC_SECONDS` | `1` | With the database store: how long a replica reuses its last read of an address before reading it again (`0`: every request). Failures on other replicas show up within this long |
 | `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
 | `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
 | `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
@@ -2068,8 +2125,9 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_SCAN_CONCURRENCY` | `4` | Pages fetched at once during a scan |
 | `SENTINEL_CSP_MAX_BODY_BYTES` | `65536` | Larger report requests get `413` (1 KiB to 1 MiB) |
 | `SENTINEL_CSP_MAX_REPORTS_PER_REQUEST` | `100` | Reports read from one batch; the rest are dropped as `batch_limit` |
-| `SENTINEL_CSP_REPORTS_PER_MINUTE` | `600` | Sustained reports accepted per site per minute, per API process |
+| `SENTINEL_CSP_REPORTS_PER_MINUTE` | `600` | Sustained reports accepted per site per minute, per API process unless the limits are shared |
 | `SENTINEL_CSP_BURST` | `300` | Reports a site may send at once; at least the batch limit |
+| `SENTINEL_CSP_LIMIT_LEASE` | `10` | With the database store: tokens a replica takes from a site's budget at a time (about one round trip per this many reports; at most this many per site per replica sit unspent). Capped at the burst |
 | `SENTINEL_CSP_MAX_GROUPS_PER_SITE` | `10000` | Distinct violation groups kept per site; new ones beyond it are dropped as `group_limit` |
 | `SENTINEL_CSP_INGEST_MODE` | `direct` | `direct` (write in the request), `buffered` (in-process buffer, batched) or `kafka` (publish; `sentinel csp consume` writes) |
 | `SENTINEL_CSP_BUFFER_MAX_REPORTS` | `50000` | Reports the buffer holds before the collector answers `503` |
@@ -2204,6 +2262,8 @@ src/script_sentinel/
                     message format, in-memory broker
   kafka.py          aiokafka publisher and subscriber (optional dependency)
   ratelimit.py      token buckets: per site for the collector, per address for failed keys
+  limitstore.py     the same limits shared through the database: leases, write-through
+                    failures, the fallback, pruning
   csp_policy.py     CSP Level 3 as data: parsing, serializing, source matching, script and
                     resource checks, policy diffs and weaknesses
   csp_builder.py    the policy suggestion, the per-script comparison and the rollout
@@ -2214,7 +2274,7 @@ src/script_sentinel/
   webhooks.py       webhook registry, Standard Webhooks signatures, JSON and Slack
                     rendering, the dispatcher (claims, leases, retries), reseal
   sealing.py        the keyring and AES-256-GCM sealing of credentials at rest
-  worker.py         the worker loop: due scans, then due deliveries
+  worker.py         the worker loop: due scans, due deliveries, full limit buckets
   render.py         the renderer interface, the Playwright renderer (isolated-world
                     recorder, CDP initiators), the fake, and merging into the inventory
   evidence.py       6.4.3 / 11.6.1 evidence: coverage, inventory, checks, digest,
@@ -2265,10 +2325,11 @@ knowing before you rely on it:
   stored export can rewrite history. Webhook URLs and secrets are encrypted only when
   `SENTINEL_WEBHOOK_KEYS` is set, and a host that holds the keyring can still read them.
 - **Keys are bearer tokens.** A leaked key works until it expires or is revoked, within its
-  role and sites. The failed-attempt throttle and the CSP rate limit are per API process,
-  and the throttle counts per address, so an attacker spread over many addresses gets
-  `SENTINEL_AUTH_FAILURE_BURST` tries from each (guessing a 256-bit secret is hopeless
-  anyway; the throttle is about load and noise).
+  role and sites. The failed-attempt throttle and the CSP rate limit are per API process
+  unless `SENTINEL_LIMIT_STORE=database`, and even shared, each replica may allow one extra
+  attempt per sync interval. The throttle counts per address, so an attacker spread over
+  many addresses gets `SENTINEL_AUTH_FAILURE_BURST` tries from each (guessing a 256-bit
+  secret is hopeless anyway; the throttle is about load and noise).
 - **The address guard is opt-in outside Compose.** With it on, the headless browser's HTTP
   requests go through it, but a `<link rel=preconnect>` hint can still make Chromium open
   a TCP connection (no request is sent), and WebRTC isn't blocked; run the renderer on a
@@ -2281,8 +2342,6 @@ knowing before you rely on it:
 - **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
   instead of keeping the keyring in the environment.
 - **OIDC for people**, so keys are left to machines.
-- **A shared store for the limits** (PostgreSQL or Redis), so replicas share one CSP budget
-  and one failed-attempt count per address.
 - **A small triage UI** over the API: the inventory, pending approvals, findings with their
   diffs, and the evidence report.
 

@@ -1634,3 +1634,69 @@ lookup.
   secrets, but still load). Behind a proxy it needs uvicorn's `FORWARDED_ALLOW_IPS`, or all
   clients share the proxy's address and one noisy client throttles everyone.
 - Scopes are per site, not per page or script, and can only be set from the CLI.
+
+## Maintenance (2026-12-15): rate limits shared between API replicas
+
+From "What I'd do next": a shared store for the limits. The CSP report budget and the
+failed-attempt throttle were token buckets in each API process, so with N replicas behind
+a load balancer a site could send N times its budget and an address could try N times as
+many bad keys. A real run with two replicas showed it: 12 of 12 reports accepted against a
+burst of 10, and 7 of 7 bad keys answered `401` against a burst of 5.
+
+**What changed**
+
+- `SENTINEL_LIMIT_STORE=database` (default `memory`, which keeps today's behaviour) moves
+  both limits into `rate_limit_buckets` (migration 0014): `(scope, key)`, tokens, last
+  update and the time the bucket is full again, all in seconds on the database's clock
+  (`clock_timestamp()` on PostgreSQL, `julianday('now')` on SQLite), so replicas whose
+  clocks drift still refill a bucket at one rate. Each change locks the row
+  (`SELECT … FOR UPDATE`, created with `ON CONFLICT DO NOTHING` when missing).
+- The CSP collector leases tokens (`limitstore.SharedRateLimiter`): it takes up to
+  `SENTINEL_CSP_LIMIT_LEASE` (default 10, capped at the burst) from the site's bucket in
+  one round trip and spends them locally. Tokens leave the shared bucket before they're
+  spent, so the replicas together never accept more than the limit; at most a lease per
+  site per replica sits unspent. Local bookkeeping only changes between awaits, so
+  concurrent requests can't spend one token twice.
+- The throttle (`limitstore.SharedFailureThrottle`) writes each failure through and keeps
+  what it last read or wrote per address for `SENTINEL_LIMIT_SYNC_SECONDS` (default 1),
+  refilling it on its own clock meanwhile. A throttled address is still refused before
+  any key lookup, and neither a working client nor a flood costs more than one
+  primary-key read per sync interval per replica. The trade-off: each replica may allow
+  one extra attempt per interval.
+- If the database can't be reached, each replica falls back to its own in-process
+  bucket, logs once on the way down and once on the way back, and counts
+  `sentinel_limit_store_errors_total{limit}`. The limits weaken to the default instead of
+  switching off.
+- The in-process `RateLimiter` and `FailureThrottle` methods became coroutines behind two
+  small protocols (`ReportLimiter`, `AttemptThrottle`), so the collector and the key check
+  don't care which store they have.
+- Rows exist only while a bucket isn't full. The worker deletes full ones on each tick
+  (`limits_pruned` in `--json` tick output, only with the database store), and the CLI
+  gets `sentinel limits list [--scope] [--json]`, `limits clear SCOPE KEY` (let an address
+  you've fixed back in) and `limits prune`.
+- README: a design note, a walkthrough with real output from two replicas (default and
+  shared), three settings, the layout, the limitation line and "What I'd do next" (the
+  item is done). Threat model rows and the hardening advice updated.
+
+**Checks**
+
+- `tests/test_limitstore.py` (53 tests on SQLite and PostgreSQL 16): the bucket operations
+  with a test clock and with the database's own clock; leases and refusals that take
+  nothing; three replicas sharing a burst of 20 out of 60 requests; 80 concurrent
+  requests on two limiters never overspending (row locks, PostgreSQL); the sync interval
+  in both directions, including `limits clear` taking effect at the next read; bounded
+  memory; the fallback with its log lines and metric; two FastAPI apps sharing one CSP
+  budget and one throttle; the worker's pruning; the CLI.
+- Real run: two `sentinel serve` processes on PostgreSQL 16, first with the default store
+  (12/12 reports, 7/7 bad keys through), then shared (10 reports accepted between them,
+  the address throttled on the seventh attempt, `limits clear` letting a valid key back
+  in). The output is in the README.
+
+**Known limitations**
+
+- Shared limits cost a round trip per lease on the collector and up to one read per
+  address per second per replica on authenticated requests.
+- Each replica may allow one extra failed attempt per sync interval, and leased CSP tokens
+  stay with the replica that leased them.
+- It's meant for PostgreSQL. SQLite works, but it is one file and has one writer, so there
+  is nothing to share.
