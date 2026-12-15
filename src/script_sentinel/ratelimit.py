@@ -5,9 +5,11 @@ tokens per second. A request costs one token per report it carries, so a browser
 batched Reporting API delivery is charged for what it actually sends.
 
 The buckets live in the process: with several API replicas each one enforces the limit
-on its own share of the traffic. That bounds what one replica stores and is enough to
-stop a single noisy page from drowning the collector; a shared limit needs a shared
-store and is not worth one yet.
+on its own share of the traffic. That is the default, and enough to stop a single noisy
+page from drowning one collector; ``SENTINEL_LIMIT_STORE=database`` shares the buckets
+between replicas instead (limitstore.py), with these classes as each replica's fallback.
+
+The methods are coroutines, like the shared ones', though these never wait on anything.
 
 :class:`FailureThrottle` counts failed API key attempts per client address the same way,
 but is only charged when an attempt fails, and is checked before a key is looked up.
@@ -20,6 +22,21 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
+
+
+class ReportLimiter(Protocol):
+    """What the CSP report collector charges: :class:`RateLimiter` or a shared one."""
+
+    async def acquire(self, key: str, cost: int = 1) -> float: ...
+
+
+class AttemptThrottle(Protocol):
+    """What the API key check consults: :class:`FailureThrottle` or a shared one."""
+
+    async def wait(self, key: str) -> float: ...
+
+    async def fail(self, key: str) -> None: ...
 
 
 @dataclass(slots=True)
@@ -40,7 +57,7 @@ class RateLimiter:
         self._buckets: dict[str, _Bucket] = {}
         self._lock = threading.Lock()
 
-    def acquire(self, key: str, cost: int = 1) -> float:
+    async def acquire(self, key: str, cost: int = 1) -> float:
         """Take ``cost`` tokens from ``key``'s bucket.
 
         Returns 0.0 when they were taken, otherwise the seconds until the bucket will hold
@@ -103,7 +120,7 @@ class FailureThrottle:
         elapsed = max(0.0, now - bucket.updated)
         return min(float(self.burst), bucket.tokens + elapsed * self.rate)
 
-    def wait(self, key: str) -> float:
+    async def wait(self, key: str) -> float:
         """Seconds until ``key`` has a failure left: 0.0 while it has one."""
         with self._lock:
             bucket = self._buckets.get(key)
@@ -112,7 +129,7 @@ class FailureThrottle:
             tokens = self._tokens(bucket, self._clock())
             return 0.0 if tokens >= 1 else (1 - tokens) / self.rate
 
-    def fail(self, key: str) -> None:
+    async def fail(self, key: str) -> None:
         """Charge one failure to ``key`` (never below zero)."""
         with self._lock:
             now = self._clock()

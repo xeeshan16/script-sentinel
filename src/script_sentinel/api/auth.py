@@ -9,9 +9,11 @@ Keys are checked in their own short transaction, so noting ``last_used_at`` neve
 on whether the request's own transaction commits.
 
 Failed attempts (a malformed, unknown, revoked or expired key) are counted per client
-address (see :class:`~script_sentinel.ratelimit.FailureThrottle`). Once an address has
-used up ``SENTINEL_AUTH_FAILURE_BURST``, its requests get ``429`` with ``Retry-After``
-before any key is looked up, so a flood of guesses costs no database queries. A request
+address (see :class:`~script_sentinel.ratelimit.FailureThrottle`, or
+:class:`~script_sentinel.limitstore.SharedFailureThrottle` with
+``SENTINEL_LIMIT_STORE=database``). Once an address has used up
+``SENTINEL_AUTH_FAILURE_BURST``, its requests get ``429`` with ``Retry-After`` before any
+key is looked up, so a flood of guesses costs no database queries. A request
 without any key is refused but not counted: that is a misconfigured client, not a guess.
 
 A site-scoped key (``sentinel keys create --site``) reaches:
@@ -38,7 +40,7 @@ from script_sentinel import auth
 from script_sentinel.config import Settings
 from script_sentinel.db.models import ApiKeyRole
 from script_sentinel.metrics import AUTH_FAILURES
-from script_sentinel.ratelimit import FailureThrottle, retry_after
+from script_sentinel.ratelimit import AttemptThrottle, retry_after
 from script_sentinel.sites import NotFoundError
 
 # (method, route) pairs a site-scoped key may call outside /v1/sites/{name}: each handler
@@ -123,8 +125,8 @@ def client_address(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _throttled(throttle: FailureThrottle, address: str) -> HTTPException | None:
-    wait = throttle.wait(address)
+async def _throttled(throttle: AttemptThrottle, address: str) -> HTTPException | None:
+    wait = await throttle.wait(address)
     if not wait:
         return None
     AUTH_FAILURES.labels("throttled").inc()
@@ -163,9 +165,9 @@ def require(
         settings: Settings = request.app.state.settings
         if settings.auth_mode == "off":
             return Principal(None, ApiKeyRole.ADMIN)
-        throttle: FailureThrottle | None = request.app.state.auth_throttle
+        throttle: AttemptThrottle | None = request.app.state.auth_throttle
         address = client_address(request)
-        if throttle is not None and (refused := _throttled(throttle, address)) is not None:
+        if throttle is not None and (refused := await _throttled(throttle, address)) is not None:
             raise refused
         try:
             token = _bearer(request)
@@ -175,7 +177,7 @@ def require(
                 sites = await auth.key_sites(session, key)
         except auth.AuthError as exc:
             if throttle is not None:
-                throttle.fail(address)
+                await throttle.fail(address)
             raise _refuse(exc.reason, str(exc)) from exc
         if not auth.allows(role, needed):
             AUTH_FAILURES.labels("forbidden").inc()

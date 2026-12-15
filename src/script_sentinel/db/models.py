@@ -41,6 +41,9 @@
 * A **finding explanation** is a finding put into plain language by an explainer (the
   built-in one or an optional LLM, see explain.py), kept so it is written once and can go
   into evidence exports. It is advisory: it never changes a finding's severity.
+* A **rate limit bucket** is one shared token bucket: a site's CSP report budget or a client
+  address's failed API key attempts, when the API's replicas share their limits through the
+  database (``SENTINEL_LIMIT_STORE=database``, see limitstore.py).
 * A **scan** is one pass over a site's pages. Each page it fetched gets a **page
   snapshot** (what happened and when), and each script found on that page gets a **script
   observation** with the attributes it had at that moment. Snapshots are kept even after a
@@ -61,6 +64,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Double,
     Enum,
     ForeignKey,
     Index,
@@ -911,6 +915,25 @@ class ApiKeySite(Base):
     site_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("sites.id", ondelete="CASCADE"), primary_key=True
     )
+
+
+class RateLimitBucket(Base):
+    """A token bucket shared by the API's replicas (see limitstore.py).
+
+    ``updated`` and ``full_at`` are seconds since the epoch on the database's clock, so
+    replicas whose clocks disagree still refill a bucket at the same rate. ``full_at`` is
+    when the bucket will be full again: from then on the row behaves exactly like a missing
+    one, which is what makes pruning safe.
+    """
+
+    __tablename__ = "rate_limit_buckets"
+    __table_args__ = (Index("ix_rate_limit_buckets_full_at", "full_at"),)
+
+    scope: Mapped[str] = mapped_column(String(16), primary_key=True)
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    tokens: Mapped[float] = mapped_column(Double)
+    updated: Mapped[float] = mapped_column(Double)
+    full_at: Mapped[float] = mapped_column(Double)
 
 
 class OutboxEvent(Base):

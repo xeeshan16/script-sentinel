@@ -37,6 +37,7 @@ TABLES = {
     "finding_explanations",
     "api_keys",
     "api_key_sites",
+    "rate_limit_buckets",
 }
 
 
@@ -82,7 +83,7 @@ def test_upgrade_and_downgrade_round_trip(database_url: str) -> None:
 
 def test_current_prints_the_revision(sqlite_url: str, capsys: pytest.CaptureFixture[str]) -> None:
     migrate.current(sqlite_url)
-    assert "0013" in capsys.readouterr().out
+    assert "0014" in capsys.readouterr().out
 
 
 def _counts(database_url: str) -> dict[str, int]:
@@ -227,7 +228,7 @@ def test_0013_downgrade_revokes_site_scoped_keys(database_url: str) -> None:
 
     asyncio.run(setup())
     migrate.downgrade(database_url, "0012")
-    assert _tables_in(database_url) == TABLES - {"api_key_sites"}
+    assert _tables_in(database_url) == TABLES - {"api_key_sites", "rate_limit_buckets"}
     assert asyncio.run(revoked()) == {"ops": False, "team": True}
     migrate.upgrade(database_url)
     assert asyncio.run(revoked()) == {"ops": False, "team": True}

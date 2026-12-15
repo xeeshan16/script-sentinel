@@ -41,7 +41,7 @@ from script_sentinel.db.models import CspDisposition, Site, utcnow
 from script_sentinel.ingest import IngestUnavailableError, ReportSink
 from script_sentinel.metrics import count_csp
 from script_sentinel.origins import InvalidUrlError, parse_origin
-from script_sentinel.ratelimit import RateLimiter, retry_after
+from script_sentinel.ratelimit import ReportLimiter, retry_after
 
 router = APIRouter(tags=["csp"])
 
@@ -133,7 +133,7 @@ async def collect(
     site = await sites.get_site(session, name)
     cors = _cors(request, site)
     limits = settings.ingest_limits()
-    limiter: RateLimiter = request.app.state.csp_limiter
+    limiter: ReportLimiter = request.app.state.csp_limiter
     parsed: ParsedPayload | None = None
     error: HTTPException | None = None
     try:
@@ -152,7 +152,7 @@ async def collect(
         error = HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     # Charge what was read (a rejected request still costs one), before any write.
     cost = min(parsed.received, limits.max_reports) if parsed else 1
-    wait = limiter.acquire(site.name, cost)
+    wait = await limiter.acquire(site.name, cost)
     if wait:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,

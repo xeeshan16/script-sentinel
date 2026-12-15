@@ -51,6 +51,12 @@ AUTH_FAILURES = Counter(
     "attempts from the client's address).",
     ["reason"],
 )
+LIMIT_STORE_ERRORS = Counter(
+    "sentinel_limit_store_errors",
+    "Rate limit checks that couldn't reach the shared store (SENTINEL_LIMIT_STORE=database) "
+    "and used the process's own count instead, by limit: csp or auth.",
+    ["limit"],
+)
 SCANS = Counter(
     "sentinel_scans",
     "Scans recorded, by trigger (manual, api, schedule) and status.",
