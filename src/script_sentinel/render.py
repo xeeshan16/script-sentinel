@@ -14,7 +14,11 @@ A :class:`Renderer` loads a page and reports every script it saw:
   were still in the document at the end (``detached`` when they weren't);
 * **imported** scripts: script requests with no element of their own (module imports,
   ``import()``), taken from the browser's network events;
-* for both, the script that loaded it, when the browser's initiator information says.
+* for both, the script that loaded it, when the browser's initiator information says;
+* the **bodies** of the scripts the browser downloaded (main frame, 2xx answers), keyed by
+  the URL the page asked for. The scanner hashes them and compares them with what its own
+  fetcher got for the same URL (see :mod:`script_sentinel.cloaking`): a skimmer that
+  serves clean code to scanners and its payload to browsers shows up as a difference.
 
 :func:`merge_rendered` folds what the browser saw into the static inventory: anything
 already in the HTML stays as it is, and the rest is appended with its discovery. The
@@ -67,7 +71,14 @@ from script_sentinel.netguard import AddressGuard, BlockedAddressError
 from script_sentinel.origins import MAX_URL_LENGTH, is_allowed, origin_of
 
 if TYPE_CHECKING:  # pragma: no cover
-    from playwright.async_api import Browser, Playwright, Request, Route, WebSocketRoute
+    from playwright.async_api import (
+        Browser,
+        Playwright,
+        Request,
+        Response,
+        Route,
+        WebSocketRoute,
+    )
 
 # Resource types a render never downloads: nothing in them can add a script.
 BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
@@ -77,6 +88,8 @@ _WORLD = "script-sentinel"
 MAX_RENDERED_SCRIPTS = 500
 # At most this many refused URLs are listed on a result (all of them are counted).
 MAX_REFUSED_LISTED = 20
+# At most this many bytes of script bodies are kept per rendered page; the rest are counted.
+MAX_RENDERED_BODY_BYTES = 32 * 1024 * 1024
 # Request headers the renderer doesn't pass on when it makes a request for the browser:
 # connection-level ones, and the ones httpx sets itself.
 _DROPPED_REQUEST_HEADERS = frozenset(
@@ -114,7 +127,8 @@ class RenderLimits:
     concurrency: int = 2  # pages rendered at once per process
     browser_path: str | None = None  # a Chromium binary instead of Playwright's own
     user_agent: str | None = None  # None keeps the browser's own
-    max_response_bytes: int = 5 * 1024 * 1024  # per request, with the address guard on
+    # Per request with the address guard on, and per script body kept for the cloaking check.
+    max_response_bytes: int = 5 * 1024 * 1024
     max_redirects: int = 5  # per request, with the address guard on
 
 
@@ -137,6 +151,15 @@ class RenderedScript:
     initiator: str | None = None  # URL of the script that loaded it, when known
 
 
+@dataclass(frozen=True, slots=True)
+class RenderedBody:
+    """The body of one script the browser downloaded for the page."""
+
+    url: str  # the URL the page asked for (before any redirect), without a fragment
+    body: bytes  # decoded (content-encoding removed), as the browser ran it
+    content_type: str | None = None
+
+
 @dataclass(slots=True)
 class RenderResult:
     url: str
@@ -150,6 +173,10 @@ class RenderResult:
     refused_requests: int = 0  # of those, refused for a non-public address
     refused: list[str] = field(default_factory=list)  # their URLs, first few, deduplicated
     websockets_closed: int = 0  # off-site WebSockets closed because the guard was on
+    # The script bodies the browser received, by URL, and how many couldn't be kept (too
+    # large, over the page's budget, or unreadable).
+    bodies: dict[str, RenderedBody] = field(default_factory=dict)
+    bodies_skipped: int = 0
 
 
 class Renderer(Protocol):
@@ -305,12 +332,16 @@ def merge_rendered(
 
 class FakeRenderer:
     """Canned results by page URL. A URL without one renders with no scripts; an exception
-    makes that page's render fail with its message."""
+    makes that page's render fail with its message. ``bodies`` holds, per page URL, the
+    script bodies the browser "received" by script URL."""
 
     def __init__(
-        self, pages: Mapping[str, Sequence[RenderedScript] | Exception] | None = None
+        self,
+        pages: Mapping[str, Sequence[RenderedScript] | Exception] | None = None,
+        bodies: Mapping[str, Mapping[str, bytes | str]] | None = None,
     ) -> None:
         self.pages = dict(pages or {})
+        self.bodies = {page: dict(scripts) for page, scripts in (bodies or {}).items()}
         self.calls: list[tuple[str, tuple[str, ...]]] = []
         self.closed = False
 
@@ -319,7 +350,17 @@ class FakeRenderer:
         canned = self.pages.get(url, ())
         if isinstance(canned, Exception):
             return RenderResult(url, RenderStatus.FAILED, error=_describe(canned))
-        return RenderResult(url, RenderStatus.OK, final_url=url, scripts=list(canned))
+        bodies = {
+            src: RenderedBody(
+                src,
+                body.encode("utf-8") if isinstance(body, str) else body,
+                "text/javascript",
+            )
+            for src, body in self.bodies.get(url, {}).items()
+        }
+        return RenderResult(
+            url, RenderStatus.OK, final_url=url, scripts=list(canned), bodies=bodies
+        )
 
     async def aclose(self) -> None:
         self.closed = True
@@ -456,6 +497,69 @@ def _blocked(exc: BaseException) -> bool:
             return True
         seen = seen.__cause__ or seen.__context__
     return False
+
+
+class _BodyCollector:
+    """Keeps the bodies of the scripts the main frame downloads during one render.
+
+    Playwright reports each response as an event; reading its body is a round trip, so
+    each read is a task and :meth:`finish` waits for them before the context closes. The
+    first 2xx body per URL is kept, keyed by the URL the page asked for (redirects are
+    followed back to it), as long as it fits ``max_body`` and the page's ``max_total``.
+    """
+
+    def __init__(self, main_frame: Any, *, max_body: int, max_total: int) -> None:
+        self.main_frame = main_frame
+        self.max_body = max_body
+        self.max_total = max_total
+        self.bodies: dict[str, RenderedBody] = {}
+        self.skipped = 0
+        self._total = 0
+        self._claimed: set[str] = set()
+        self._tasks: list[asyncio.Task[None]] = []
+
+    def on_response(self, response: Response) -> None:
+        request = response.request
+        if request.resource_type != "script" or not 200 <= response.status < 300:
+            return
+        try:
+            if request.frame != self.main_frame:
+                return
+        except Exception:  # pragma: no cover - requests without a frame (workers)
+            return
+        first = request
+        while first.redirected_from is not None:
+            first = first.redirected_from
+        url = _http_url(first.url)
+        if url is None or url in self._claimed:
+            return
+        self._claimed.add(url)
+        length = response.headers.get("content-length", "")
+        if length.isdigit() and int(length) > self.max_body:
+            self.skipped += 1
+            return
+        self._tasks.append(asyncio.ensure_future(self._read(url, response)))
+
+    async def _read(self, url: str, response: Response) -> None:
+        try:
+            body = await response.body()
+        except Exception:
+            self.skipped += 1
+            return
+        if len(body) > self.max_body or self._total + len(body) > self.max_total:
+            self.skipped += 1
+            return
+        self._total += len(body)
+        self.bodies[url] = RenderedBody(url, body, response.headers.get("content-type"))
+
+    async def finish(self, timeout: float) -> None:
+        """Wait up to ``timeout`` seconds for the reads; the ones still running are skipped."""
+        if not self._tasks:
+            return
+        _, pending = await asyncio.wait(self._tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+            self.skipped += 1
 
 
 class _ResponseTooLargeError(Exception):
@@ -637,6 +741,12 @@ class PlaywrightRenderer:
                     error=f"the page navigated off the allowlist to {where[:200]}",
                 )
 
+            collector = _BodyCollector(
+                page.main_frame,
+                max_body=self.limits.max_response_bytes,
+                max_total=MAX_RENDERED_BODY_BYTES,
+            )
+            page.on("response", collector.on_response)
             await context.route("**/*", route)
             if clients is not None:
                 await context.route_web_socket(lambda u: _off_site(u, origins), close_socket)
@@ -674,6 +784,7 @@ class PlaywrightRenderer:
             )
             elements = json.loads(evaluated["result"]["value"])
             scripts = combine(elements, [(u, i) for frame, u, i in requests if frame == main_frame])
+            await collector.finish(self.limits.settle_seconds + 5)
             return RenderResult(
                 url,
                 RenderStatus.OK,
@@ -684,6 +795,8 @@ class PlaywrightRenderer:
                 refused_requests=guarded.refused_count,
                 refused=guarded.refused,
                 websockets_closed=guarded.websockets_closed,
+                bodies=collector.bodies,
+                bodies_skipped=collector.skipped,
             )
         finally:
             with suppress(Exception):

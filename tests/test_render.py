@@ -294,6 +294,18 @@ async def test_fake_renderer() -> None:
     assert fake.closed
 
 
+async def test_fake_renderer_hands_back_canned_bodies() -> None:
+    fake = FakeRenderer(
+        {PAGE: [RenderedScript("https://cdn.test/a.js")]},
+        bodies={PAGE: {"https://cdn.test/a.js": "window.a = 1;", "https://cdn.test/b.js": b"b"}},
+    )
+    result = await fake.render(PAGE, [])
+    assert result.bodies["https://cdn.test/a.js"].body == b"window.a = 1;"
+    assert result.bodies["https://cdn.test/b.js"].content_type == "text/javascript"
+    assert result.bodies_skipped == 0
+    assert (await fake.render("https://shop.test/other", [])).bodies == {}
+
+
 def test_unavailable_result() -> None:
     result = render.unavailable(PAGE)
     assert result.status is RenderStatus.UNAVAILABLE
@@ -440,6 +452,81 @@ async def test_chromium_sees_scripts_that_remove_themselves(
 
 
 @browser
+async def test_chromium_keeps_the_bodies_the_page_received(
+    chromium: PlaywrightRenderer, fixture_site: FixtureSite, cdn: FixtureSite
+) -> None:
+    cdn.set("/a.js", "window.a = 1;", content_type="text/javascript; charset=utf-8")
+    cdn.set("/r", b"", 302, location=cdn.url("/final.js"))
+    cdn.set(
+        "/final.js",
+        gzip.compress(b"window.final = 1;"),
+        content_type="text/javascript",
+        content_encoding="gzip",
+    )
+    cdn.set("/gone.js", "nope", 404, content_type="text/javascript")
+    cdn.page("/frame", f'<script src="{cdn.url("/in-frame.js")}"></script>')
+    cdn.set("/in-frame.js", "window.f = 1;", content_type="text/javascript")
+    fixture_site.page(
+        "/p",
+        f"""<html><head><script src="{cdn.url("/a.js")}#x"></script>
+        <script src="{cdn.url("/gone.js")}"></script>
+        <script>
+        var s = document.createElement("script");
+        s.src = "{cdn.url("/r")}";
+        document.head.appendChild(s);
+        </script></head><body><iframe src="{cdn.url("/frame")}"></iframe></body></html>""",
+    )
+    result = await chromium.render(fixture_site.url("/p"), [fixture_site.origin])
+    assert result.status is RenderStatus.OK, result.error
+    # Keyed by the URL the page asked for: no fragment, and a redirect's first URL. The
+    # body is decoded. A 404 and the iframe's script (another document) aren't kept.
+    assert {url: b.body for url, b in result.bodies.items()} == {
+        cdn.url("/a.js"): b"window.a = 1;",
+        cdn.url("/r"): b"window.final = 1;",
+    }
+    assert result.bodies[cdn.url("/a.js")].content_type == "text/javascript; charset=utf-8"
+    assert result.bodies_skipped == 0
+
+
+@browser
+async def test_chromium_skips_bodies_over_the_limits(
+    fixture_site: FixtureSite, cdn: FixtureSite, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cdn.set("/small.js", "window.s = 1;", content_type="text/javascript")
+    cdn.set("/big.js", "window.b = '" + "x" * 100 + "';", content_type="text/javascript")
+    cdn.set("/other.js", "window.o = 2;", content_type="text/javascript")
+    fixture_site.page(
+        "/p",
+        f"""<html><head><script src="{cdn.url("/small.js")}"></script>
+        <script src="{cdn.url("/big.js")}"></script></head></html>""",
+    )
+    fixture_site.page(
+        "/q",
+        f"""<html><head><script src="{cdn.url("/small.js")}"></script>
+        <script src="{cdn.url("/other.js")}"></script></head></html>""",
+    )
+    renderer = PlaywrightRenderer(
+        RenderLimits(
+            timeout_seconds=10, settle_seconds=1, browser_path=browser_path(), max_response_bytes=50
+        )
+    )
+    try:
+        # One body is over the per-body limit (its content-length says so).
+        result = await renderer.render(fixture_site.url("/p"), [fixture_site.origin])
+        assert result.status is RenderStatus.OK, result.error
+        assert list(result.bodies) == [cdn.url("/small.js")]
+        assert result.bodies_skipped == 1
+        # Two fit the per-body limit, but only one fits the page's budget.
+        monkeypatch.setattr(render, "MAX_RENDERED_BODY_BYTES", 20)
+        result = await renderer.render(fixture_site.url("/q"), [fixture_site.origin])
+        assert result.status is RenderStatus.OK, result.error
+        assert len(result.bodies) == 1
+        assert result.bodies_skipped == 1
+    finally:
+        await renderer.aclose()
+
+
+@browser
 async def test_chromium_stays_on_the_allowlist(
     chromium: PlaywrightRenderer, fixture_site: FixtureSite, cdn: FixtureSite
 ) -> None:
@@ -568,6 +655,9 @@ async def test_with_the_guard_off_site_requests_are_made_through_it(
     seen = {s.src or s.body for s in result.scripts}
     assert {cdn.url("/s.js"), cdn.url("/r"), "window.z = 1"} <= seen
     assert cdn.url("/z.js") not in seen
+    # The bodies the guard handed the browser are kept like any other, decoded.
+    assert result.bodies[cdn.url("/r")].body.startswith(b'var u = document.createElement(')
+    assert cdn.url("/s.js") in result.bodies
 
 
 @browser
