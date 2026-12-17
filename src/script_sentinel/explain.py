@@ -166,7 +166,7 @@ def facts_of(finding: Finding) -> dict[str, Any]:
     ):
         if d.get(key):
             facts[key] = _list(d[key], limit)
-    for key in ("host", "reverted", "to_previously_approved", "detached"):
+    for key in ("host", "reverted", "to_previously_approved", "detached", "cosmetic"):
         if key in d and d[key] is not None:
             facts[key] = d[key]
     if d.get("rendered_pages"):
@@ -261,6 +261,20 @@ def _summary(facts: Mapping[str, Any]) -> str:
         similarity = facts.get("similarity")
         tail = f" {round(similarity * 100)}% of its tokens are unchanged." if similarity else ""
         return f"{first} The rules found no new destinations or skimmer behaviour.{tail}"
+    if kind == FindingKind.SCRIPT_CLOAKED:
+        first = (
+            f"{script} served the browser rendering {where} different code than a direct "
+            "download, which got the same body twice."
+        )
+        if facts.get("cosmetic"):
+            return first + " Only comments or whitespace differ: the code is the same."
+        if lead_verdict:
+            return f"{first} The browser's code {lead_verdict}."
+        if facts.get("hosts_added"):
+            return f"{first} Only the browser's code references " + (
+                ", ".join(facts["hosts_added"][:5]) + "."
+            )
+        return f"{first} The rules found no extra destinations or skimmer behaviour in it."
     if kind == FindingKind.SCRIPT_SUSPICIOUS:
         return (
             f"{script} was already on {where} when monitoring started, and its code "
@@ -357,6 +371,13 @@ def _recommendation(facts: Mapping[str, Any]) -> str:
         return (
             "No code changed. If the script is pinned, approve the new body; then resolve "
             "the finding with a note."
+        )
+    if kind == FindingKind.SCRIPT_CLOAKED and severity not in _HIGH:
+        return (
+            "Find out why the script answers browsers and the scanner differently: compare "
+            "the two bodies and ask the vendor. A script that serves builds by user agent "
+            "on purpose is accepted by approving the browser's body. If nobody can explain "
+            "it, treat it as a skimmer hiding from scanners. Resolve the finding with a note."
         )
     if severity in _HIGH or kind == FindingKind.SCRIPT_SUSPICIOUS:
         where = " from the payment pages" if payment else ""

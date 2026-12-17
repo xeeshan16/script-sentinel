@@ -269,6 +269,34 @@ def suspicious_severity(verdicts: Sequence[Verdict], *, payment_page: bool) -> A
     return Assessment(severity, tuple(reasons))
 
 
+def cloaked_severity(analysis: ChangeAnalysis, *, cosmetic: bool, payment_page: bool) -> Assessment:
+    """The severity of a script that served the rendering browser a different body than
+    the fetcher, which got its own body twice (see :mod:`script_sentinel.cloaking`)."""
+    if cosmetic:
+        severity = Severity.LOW
+        reasons = [
+            "the browser received the same code as a direct download, with different "
+            "comments or whitespace"
+        ]
+    else:
+        severity = Severity.MEDIUM
+        reasons = [
+            "the browser received a different body than a direct download, which got the "
+            "same body twice"
+        ]
+        if analysis.hosts_added:
+            severity = Severity.HIGH
+            reasons.append(
+                "the browser's body references hosts the direct download doesn't: "
+                + ", ".join(analysis.hosts_added[:5])
+            )
+    severity = _apply_verdicts(severity, reasons, analysis.verdicts)
+    if payment_page:
+        severity = raise_severity(severity)
+        reasons.append("runs on a payment page")
+    return Assessment(severity, tuple(reasons))
+
+
 def added_severity(
     *, inline: bool, new_host: bool, payment_page: bool, verdicts: Sequence[Verdict] = ()
 ) -> Assessment:

@@ -96,6 +96,9 @@ class Route:
     body: bytes
     status: int = 200
     headers: dict[str, str] = field(default_factory=dict)
+    # Served instead of ``body`` to user agents that say they are a browser ("Mozilla/"):
+    # how a cloaking skimmer hides from scanners.
+    browser_body: bytes | None = None
 
 
 class FixtureSite:
@@ -112,13 +115,18 @@ class FixtureSite:
                 site.requests.append((self.path, self.headers.get("user-agent", "")))
                 site.headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
                 route = site.routes.get(self.path) or Route(b"not found", 404)
+                body = route.body
+                if route.browser_body is not None and "Mozilla/" in self.headers.get(
+                    "user-agent", ""
+                ):
+                    body = route.browser_body
                 self.send_response(route.status)
                 headers = {"content-type": "text/html; charset=utf-8", **route.headers}
                 for key, value in headers.items():
                     self.send_header(key, value)
-                self.send_header("content-length", str(len(route.body)))
+                self.send_header("content-length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(route.body)
+                self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -148,6 +156,14 @@ class FixtureSite:
         raw = body.encode("utf-8") if isinstance(body, str) else body
         self.routes[path] = Route(
             raw, status, {key.replace("_", "-"): value for key, value in headers.items()}
+        )
+
+    def cloak(self, path: str, *, clean: str, for_browsers: str) -> None:
+        """Serve ``for_browsers`` to browsers and ``clean`` to everything else."""
+        self.routes[path] = Route(
+            clean.encode("utf-8"),
+            headers={"content-type": "text/javascript"},
+            browser_body=for_browsers.encode("utf-8"),
         )
 
     def paths(self) -> list[str]:

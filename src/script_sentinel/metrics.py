@@ -73,6 +73,12 @@ FINDINGS = Counter(
     "Findings raised by scans, by kind and severity.",
     ["kind", "severity"],
 )
+RENDER_CHECKS = Counter(
+    "sentinel_render_checks",
+    "Script bodies the rendering browser received, compared with the fetcher's, by outcome "
+    "(match, differs, volatile, unchecked).",
+    ["outcome"],
+)
 CSP_REPORTS = Counter(
     "sentinel_csp_reports",
     "CSP reports received by the collector: accepted (counted or queued) or dropped, by reason.",

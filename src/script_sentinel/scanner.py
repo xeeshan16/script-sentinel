@@ -19,6 +19,9 @@ For a site with ``render_pages``, each page is also loaded in a headless browser
 :class:`~script_sentinel.render.Renderer`, and scripts only the running page had (injected
 by other scripts, or imported by modules) join the page's inventory with how they were
 found. From there they are fetched, hashed, versioned, authorized and judged like any other.
+The bodies the browser received are compared with the fetcher's for the same URLs (see
+:mod:`script_sentinel.cloaking`): each script fetch records how they compared, and a body
+only the browser got is recorded as a version and raises ``script.cloaked``.
 
 Policies can change how external scripts are identified: one that drops cache-busting
 query parameters makes ``app.js?v=1`` and ``app.js?v=2`` the same inventory entry. Inline
@@ -45,12 +48,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from script_sentinel import audit, authorization, findings, outbox, schedule
+from script_sentinel import audit, authorization, cloaking, findings, outbox, schedule
 from script_sentinel.changes import KnownBlock, SeenBlock, match_inline_blocks
 from script_sentinel.db.models import (
     AuthorizationStatus,
     Page,
     PageSnapshot,
+    RenderCheck,
     RenderStatus,
     Scan,
     ScanStatus,
@@ -69,7 +73,7 @@ from script_sentinel.db.models import (
 )
 from script_sentinel.fetch import FetchResult, PageFetcher, ScriptFetchResult
 from script_sentinel.inventory import PageInventory, ParsedScript, inline_locator, parse_scripts
-from script_sentinel.metrics import FINDINGS, SCAN_DURATION, SCANS
+from script_sentinel.metrics import FINDINGS, RENDER_CHECKS, SCAN_DURATION, SCANS
 from script_sentinel.render import Renderer, RenderResult, merge_rendered, unavailable
 from script_sentinel.sites import NotFoundError, ValidationError, get_site, list_pages
 from script_sentinel.sri import check_integrity_digests
@@ -284,14 +288,17 @@ async def record_scan(
     trigger: ScanTrigger,
     started_at: datetime,
     scripts: Mapping[str, FetchedScript] | None = None,
+    checks: Mapping[str, cloaking.BodyCheck] | None = None,
     clock: Callable[[], datetime] = utcnow,
 ) -> Scan:
     """Write a scan, its snapshots and script fetches, and upsert the inventory and versions.
 
     ``scripts`` holds the external scripts fetched for this scan, by URL. An external
     script missing from it is recorded without a version (its integrity is ``unverified``).
+    ``checks`` holds how the bodies the rendering browser received compare with them.
     """
     scripts = scripts or {}
+    checks = checks or {}
     policies = await authorization.load_policies(session, site.id)
     existing = {
         s.locator: s for s in await session.scalars(select(Script).where(Script.site_id == site.id))
@@ -314,7 +321,8 @@ async def record_scan(
         session,
         site.id,
         [d.sha384 for d in inline_digests.values()]
-        + [f.digest.sha384 for f in scripts.values() if f.digest is not None],
+        + [f.digest.sha384 for f in scripts.values() if f.digest is not None]
+        + [c.rendered.sha384 for c in checks.values() if c.outcome is RenderCheck.DIFFERS],
     )
     scan = Scan(
         site_id=site.id,
@@ -448,11 +456,26 @@ async def record_scan(
             session.add(observation)
             observations.append(observation)
 
+    # What the fetcher (or the HTML) served each script; bodies only the browser got are
+    # kept apart from these (see script_sentinel.cloaking).
+    fetcher_served = {script_id: set(ids) for script_id, ids in served.items()}
+    cloaked: dict[uuid.UUID, dict[uuid.UUID, tuple[uuid.UUID, str]]] = {}
     for url, (script, version) in sorted(external.items()):
         fetched = scripts.get(url)
         if fetched is None:
             continue
         sf = fetched.fetch
+        check = checks.get(url)
+        rendered_version: ScriptVersion | None = None
+        if check is not None:
+            RENDER_CHECKS.labels(check.outcome.value).inc()
+            if check.outcome is RenderCheck.DIFFERS and version is not None:
+                was_changed = script.id in changed
+                rendered_version = record_version(script, check.rendered, fetched.fetched_at)
+                if not was_changed:  # a body only the browser got isn't a change
+                    changed.discard(script.id)
+                if rendered_version.id not in fetcher_served.get(script.id, set()):
+                    cloaked.setdefault(script.id, {})[rendered_version.id] = (version.id, url)
         session.add(
             ScriptFetch(
                 scan=scan,
@@ -468,6 +491,9 @@ async def record_scan(
                 error=sf.error[:1024] if sf.error else None,
                 new_version=version is not None and version.id in new_versions,
                 fetched_at=fetched.fetched_at,
+                render_check=check.outcome if check else None,
+                rendered_sha384=check.rendered.sha384 if check else None,
+                rendered_version=rendered_version,
             )
         )
         if sf.outcome is ScriptFetchOutcome.OK:
@@ -482,6 +508,7 @@ async def record_scan(
             previous_ids=list(script.current_version_ids or ()),
             served_ids=set(served.get(script.id, ())),
             is_new=script.locator in new,
+            cloaked=cloaked.get(script.id, {}),
         )
         for script in seen_scripts
     }
@@ -584,6 +611,20 @@ async def scan_site(
                 clock=clock,
             )
             fetching.set_attribute("scripts", len(scripts))
+        checks: dict[str, cloaking.BodyCheck] = {}
+        if cloaking.rendered_bodies(results):
+            with tracer.start_as_current_span("scan.check_bodies") as checking:
+                checks = await cloaking.check_bodies(
+                    results,
+                    scripts,
+                    fetcher,
+                    trusted_origins=list(site.allowed_origins),
+                    concurrency=concurrency,
+                )
+                checking.set_attribute("checked", len(checks))
+                checking.set_attribute(
+                    "differs", sum(c.outcome is RenderCheck.DIFFERS for c in checks.values())
+                )
         with tracer.start_as_current_span("scan.record"):
             scan = await record_scan(
                 session,
@@ -592,6 +633,7 @@ async def scan_site(
                 trigger=trigger,
                 started_at=started_at,
                 scripts=scripts,
+                checks=checks,
                 clock=clock,
             )
         span.set_attribute("sentinel.scan_id", str(scan.id))

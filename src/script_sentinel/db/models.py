@@ -162,6 +162,9 @@ class FindingKind(enum.StrEnum):
     SCRIPT_REFORMATTED = "script.reformatted"
     # A script on a page's first scan that the skimmer heuristics flag (high or worse).
     SCRIPT_SUSPICIOUS = "script.suspicious"
+    # A script that served the rendering browser a different body than the scanner's
+    # fetcher, which got its own body twice (see script_sentinel.cloaking).
+    SCRIPT_CLOAKED = "script.cloaked"
 
 
 class FindingStatus(enum.StrEnum):
@@ -207,6 +210,15 @@ class ScriptFetchOutcome(enum.StrEnum):
     TOO_LARGE = "too_large"
     BAD_REDIRECT = "bad_redirect"  # redirected to something that isn't http(s)
     FETCH_ERROR = "fetch_error"
+
+
+class RenderCheck(enum.StrEnum):
+    """How the body the rendering browser received compares with the fetcher's."""
+
+    MATCH = "match"  # the same bytes
+    DIFFERS = "differs"  # different, and a second download got the fetcher's body again
+    VOLATILE = "volatile"  # different, but the fetcher's two downloads differ too
+    UNCHECKED = "unchecked"  # no fetcher body to compare with, or the second download failed
 
 
 class SriStatus(enum.StrEnum):
@@ -676,10 +688,20 @@ class ScriptFetch(Base):
     # Whether this scan saw this body for the first time (a new version of the script).
     new_version: Mapped[bool] = mapped_column(Boolean, default=False)
     fetched_at: Mapped[datetime] = mapped_column(default=utcnow)
+    # Sites that render pages: the body the browser received for this URL, and how it
+    # compares with the fetcher's. A body that ``differs`` is recorded as a version too.
+    render_check: Mapped[RenderCheck | None] = mapped_column(_enum(RenderCheck, "render_check"))
+    rendered_sha384: Mapped[str | None] = mapped_column(String(96))
+    rendered_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("script_versions.id", ondelete="SET NULL")
+    )
 
     scan: Mapped[Scan] = relationship(back_populates="script_fetches")
     script: Mapped[Script] = relationship()
-    version: Mapped[ScriptVersion | None] = relationship()
+    version: Mapped[ScriptVersion | None] = relationship(foreign_keys=[version_id])
+    rendered_version: Mapped[ScriptVersion | None] = relationship(
+        foreign_keys=[rendered_version_id]
+    )
 
 
 class Policy(Base):

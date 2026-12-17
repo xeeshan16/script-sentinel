@@ -18,7 +18,14 @@ with what it served at the end of the previous successful fetch
   already running when monitoring started doesn't quietly become the baseline;
 * a script only rendering the page found (see :mod:`script_sentinel.render`) is measured
   against the page's first *rendered* scan instead, so turning rendering on is a baseline
-  too. Its findings say which script loaded it and whether it removed its own element.
+  too. Its findings say which script loaded it and whether it removed its own element;
+* a script that served the rendering browser a different body than the scanner's fetcher,
+  which got its own body twice (see :mod:`script_sentinel.cloaking`), raises
+  ``script.cloaked`` with the diff from the fetcher's body to the browser's. The browser's
+  body is one the script served, but it raises this finding instead of ``script.changed``.
+  It isn't raised again while a ``script.cloaked`` finding for the same body is open or
+  acknowledged, nor at all for a body someone approved (a vendor serving builds by user
+  agent, say).
 
 Every finding on a body carries the heuristics' evidence: for a change, the signals the new
 body added and the verdicts on them; for a new or suspicious script, all of its signals
@@ -50,6 +57,7 @@ from script_sentinel.changes import (
     added_severity,
     analyze_change,
     change_severity,
+    cloaked_severity,
     entropy,
     references,
     severity_at_least,
@@ -93,6 +101,9 @@ class ScriptActivity:
     rendered_pages: set[str] = field(default_factory=set)
     initiators: set[str] = field(default_factory=set)
     detached: bool = False
+    # Bodies only the rendering browser got: their version id -> (the version the fetcher
+    # got for the same URL, that URL). See script_sentinel.cloaking.
+    cloaked: dict[uuid.UUID, tuple[uuid.UUID, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,34 +275,80 @@ async def detect(
             wanted |= previous | activity.served_ids
         elif activity.is_new and activity.served_ids:
             wanted |= activity.served_ids
+        for rendered_id, (fetched_id, _) in activity.cloaked.items():
+            wanted |= {rendered_id, fetched_id}
     bodies = await _bodies(session, wanted)
+    still_open = await _open_cloaked(session, [a for a in activities if a.cloaked])
     now = clock()
     raised: list[Finding] = []
     for activity in sorted(activities, key=lambda a: a.script.locator):
-        before = [bodies[uuid.UUID(v)] for v in activity.previous_ids if uuid.UUID(v) in bodies]
         context = context_for(activity.script, own_hosts)
-        if activity.is_new:
-            static_pages = activity.pages - activity.rendered_pages
-            if static_pages & baseline or activity.rendered_pages & render_baseline:
-                raised.append(await _added(scan, activity, bodies, hosts, context, now))
-            else:
-                suspicious = await _suspicious(scan, activity, bodies, context, now)
-                if suspicious is not None:
-                    raised.append(suspicious)
-            continue
-        if not before:
-            continue
-        for new_id in sorted(activity.served_ids - {b.id for b in before}):
-            new = bodies[new_id]
-            old = _closest(new, before)
-            raised.append(await _changed(scan, activity, old, new, context, now))
+        raised.extend(
+            await _script_findings(
+                scan, activity, bodies, hosts, context, now, baseline, render_baseline
+            )
+        )
+        for rendered_id, (fetched_id, url) in sorted(activity.cloaked.items()):
+            rendered = bodies[rendered_id]
+            if rendered.approved or (activity.script.id, rendered_id) in still_open:
+                continue
+            raised.append(
+                await _cloaked(scan, activity, bodies[fetched_id], rendered, url, context, now)
+            )
     for finding in raised:
         session.add(finding)
     return raised
 
 
+async def _script_findings(
+    scan: Scan,
+    activity: ScriptActivity,
+    bodies: dict[uuid.UUID, _Body],
+    hosts: set[str],
+    context: Context,
+    now: datetime,
+    baseline: AbstractSet[str],
+    render_baseline: AbstractSet[str],
+) -> list[Finding]:
+    """A script's ``added``, ``suspicious``, ``changed`` and ``reformatted`` findings."""
+    if activity.is_new:
+        static_pages = activity.pages - activity.rendered_pages
+        if static_pages & baseline or activity.rendered_pages & render_baseline:
+            return [await _added(scan, activity, bodies, hosts, context, now)]
+        suspicious = await _suspicious(scan, activity, bodies, context, now)
+        return [suspicious] if suspicious is not None else []
+    before = [bodies[uuid.UUID(v)] for v in activity.previous_ids if uuid.UUID(v) in bodies]
+    if not before:
+        return []
+    out = []
+    for new_id in sorted(activity.served_ids - {b.id for b in before} - set(activity.cloaked)):
+        new = bodies[new_id]
+        out.append(await _changed(scan, activity, _closest(new, before), new, context, now))
+    return out
+
+
+async def _open_cloaked(
+    session: AsyncSession, activities: Sequence[ScriptActivity]
+) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    """(script, version) of the open or acknowledged ``script.cloaked`` findings."""
+    if not activities:
+        return set()
+    rows = await session.execute(
+        select(Finding.script_id, Finding.version_id).where(
+            Finding.kind == FindingKind.SCRIPT_CLOAKED.value,
+            Finding.status != FindingStatus.RESOLVED,
+            Finding.script_id.in_([a.script.id for a in activities]),
+        )
+    )
+    return {(row[0], row[1]) for row in rows if row[0] is not None and row[1] is not None}
+
+
 def _served(activity: ScriptActivity, bodies: dict[uuid.UUID, _Body]) -> list[_Body]:
-    return sorted((bodies[i] for i in activity.served_ids if i in bodies), key=lambda b: b.id)
+    """The bodies the script served the fetcher (or inline) this scan."""
+    return sorted(
+        (bodies[i] for i in activity.served_ids if i in bodies and i not in activity.cloaked),
+        key=lambda b: b.id,
+    )
 
 
 def _heuristics_detail(report: Report, verdicts: Sequence[Verdict]) -> dict[str, Any]:
@@ -429,6 +486,50 @@ async def _changed(
         detail,
         version_id=new.id,
         previous_version_id=old.id,
+        created_at=now,
+    )
+
+
+async def _cloaked(
+    scan: Scan,
+    activity: ScriptActivity,
+    fetched: _Body,
+    rendered: _Body,
+    url: str,
+    context: Context,
+    now: datetime,
+) -> Finding:
+    script = activity.script
+    cosmetic = (
+        fetched.normalized_sha384 is not None
+        and fetched.normalized_sha384 == rendered.normalized_sha384
+    )
+    analysis = await asyncio.to_thread(
+        analyze_change,
+        fetched.text,
+        rendered.text,
+        old_size=fetched.size_bytes,
+        new_size=rendered.size_bytes,
+        context=context,
+    )
+    assessment = cloaked_severity(analysis, cosmetic=cosmetic, payment_page=activity.payment_page)
+    detail = {
+        **_pages_detail(activity),
+        "url": url,
+        "from_sha384": fetched.sha384,
+        "to_sha384": rendered.sha384,
+        "cosmetic": cosmetic,
+        **analysis.to_dict(),
+    }
+    return _finding(
+        scan,
+        script,
+        FindingKind.SCRIPT_CLOAKED,
+        assessment,
+        f"Script served the browser a different body: {script.locator}",
+        detail,
+        version_id=rendered.id,
+        previous_version_id=fetched.id,
         created_at=now,
     )
 

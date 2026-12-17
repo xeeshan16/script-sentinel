@@ -108,6 +108,9 @@ def _detail(scan: Scan, site_name: str, raised: list[Finding]) -> ScanDetail:
                 sri=f.version.sri if f.version else None,
                 new_version=f.new_version,
                 fetched_at=f.fetched_at,
+                render_check=f.render_check,
+                rendered_sha384=f.rendered_sha384,
+                rendered_version_id=f.rendered_version_id,
             )
             for f in scan.script_fetches
         ],

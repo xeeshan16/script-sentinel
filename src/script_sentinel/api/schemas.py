@@ -26,6 +26,7 @@ from script_sentinel.db.models import (
     OutboxEvent,
     Policy,
     PolicyKind,
+    RenderCheck,
     RenderStatus,
     ScanStatus,
     ScanTrigger,
@@ -231,6 +232,15 @@ class ScriptFetchOut(BaseModel):
     sri: str | None
     new_version: bool
     fetched_at: datetime
+    render_check: RenderCheck | None = Field(
+        default=None,
+        description="Sites that render pages: how the body the browser received for this URL "
+        "compares with the fetcher's (match, differs, volatile, unchecked).",
+    )
+    rendered_sha384: str | None = None
+    rendered_version_id: uuid.UUID | None = Field(
+        default=None, description="The browser's body, recorded as a version when it differs."
+    )
 
 
 class ScanDetail(ScanOut):
@@ -447,7 +457,13 @@ class ChainOut(BaseModel):
 class FindingOut(BaseModel):
     id: uuid.UUID
     kind: str = Field(
-        examples=["script.changed", "script.added", "script.reformatted", "script.suspicious"]
+        examples=[
+            "script.changed",
+            "script.added",
+            "script.reformatted",
+            "script.suspicious",
+            "script.cloaked",
+        ]
     )
     severity: Severity
     status: FindingStatus

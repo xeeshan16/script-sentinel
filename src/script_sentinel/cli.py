@@ -10,6 +10,7 @@ import json
 import math
 import signal as os_signal
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -62,6 +63,7 @@ from script_sentinel.db.models import (
     PageSnapshot,
     Policy,
     PolicyKind,
+    RenderCheck,
     RenderStatus,
     Scan,
     ScanStatus,
@@ -534,6 +536,11 @@ def _scan_json(scan: Scan, site_name: str, raised: list[Finding]) -> dict[str, A
                 "sha384": f.version.sha384 if f.version else None,
                 "sri": f.version.sri if f.version else None,
                 "new_version": f.new_version,
+                "render_check": f.render_check.value if f.render_check else None,
+                "rendered_sha384": f.rendered_sha384,
+                "rendered_version_id": (
+                    str(f.rendered_version_id) if f.rendered_version_id else None
+                ),
             }
             for f in scan.script_fetches
         ],
@@ -731,6 +738,12 @@ def _print_scan(scan: Scan, site_name: str, changes: _Changes) -> None:
         f"bodies: {scan.scripts_fetched} external fetched, {scan.scripts_fetch_failed} failed; "
         f"{scan.versions_new} new versions, {scan.scripts_changed} scripts changed"
     )
+    checks = Counter(f.render_check for f in scan.script_fetches if f.render_check)
+    if checks:
+        typer.echo(
+            "browser vs fetcher: "
+            + ", ".join(f"{checks[c]} {c.value}" for c in RenderCheck if checks[c])
+        )
     skipped_payment = [
         s.url
         for s in scan.snapshots
@@ -754,6 +767,14 @@ def _print_scan(scan: Scan, site_name: str, changes: _Changes) -> None:
         typer.secho(
             f"warning: {len(failed)} external scripts could not be fetched, so their "
             "integrity was not checked this scan",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    if checks[RenderCheck.DIFFERS]:
+        typer.secho(
+            f"warning: {checks[RenderCheck.DIFFERS]} scripts served the rendering browser a "
+            "different body than a direct download, which got the same body twice "
+            f"(possible cloaking); see: sentinel findings list {site_name}",
             fg=typer.colors.YELLOW,
             err=True,
         )
@@ -1679,6 +1700,13 @@ def findings_show(
         typer.echo(
             f"  found by rendering the page; loaded by: {loaded_by}"
             + ("; it removed its own element" if detail.get("detached") else "")
+        )
+    if finding.kind == FindingKind.SCRIPT_CLOAKED:
+        typer.echo(
+            f"  {detail.get('url')}: a direct download got sha384 "
+            f"{_short(str(detail.get('from_sha384')), 16)} twice; the browser got "
+            f"{_short(str(detail.get('to_sha384')), 16)} (the diff below goes from one to "
+            "the other)"
         )
     if finding.status_changed_by:
         typer.echo(

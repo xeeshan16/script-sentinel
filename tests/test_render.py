@@ -656,7 +656,7 @@ async def test_with_the_guard_off_site_requests_are_made_through_it(
     assert {cdn.url("/s.js"), cdn.url("/r"), "window.z = 1"} <= seen
     assert cdn.url("/z.js") not in seen
     # The bodies the guard handed the browser are kept like any other, decoded.
-    assert result.bodies[cdn.url("/r")].body.startswith(b'var u = document.createElement(')
+    assert result.bodies[cdn.url("/r")].body.startswith(b"var u = document.createElement(")
     assert cdn.url("/s.js") in result.bodies
 
 
