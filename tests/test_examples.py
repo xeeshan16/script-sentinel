@@ -52,6 +52,22 @@ def test_fixture_servers(demo: serve.Demo) -> None:  # type: ignore[name-defined
     assert tag.headers["content-type"] == "text/javascript"
 
 
+def test_the_cdn_can_cloak_a_script_from_non_browsers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "w.js").write_text("clean();")
+    (tmp_path / "w.browser.js").write_text("payload();")
+    monkeypatch.setattr(serve, "CDN_DIR", tmp_path)
+    with serve.start() as running:
+        url = f"{running.cdn_origin}/w.js"
+        assert httpx.get(url, headers={"user-agent": "script-sentinel/1"}).text == "clean();"
+        browser = httpx.get(url, headers={"user-agent": "Mozilla/5.0 HeadlessChrome"})
+        assert browser.text == "payload();"
+        assert browser.headers["content-type"] == "text/javascript"
+        (tmp_path / "w.browser.js").unlink()
+        assert httpx.get(url, headers={"user-agent": "Mozilla/5.0"}).text == "clean();"
+
+
 def test_fixture_servers_can_advertise_another_host() -> None:
     # In a container that listens on every interface but is reached as "shop".
     with serve.start(advertise="shop.test") as running:

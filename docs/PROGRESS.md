@@ -1700,3 +1700,68 @@ burst of 10, and 7 of 7 bad keys answered `401` against a burst of 5.
   stay with the replica that leased them.
 - It's meant for PostgreSQL. SQLite works, but it is one file and has one writer, so there
   is nothing to share.
+
+## Maintenance (2026-12-17): catch scripts that cloak
+
+From "What I'd do next": catch cloaking. A skimmer that cloaks serves its payload only to
+what looks like a shopper's browser and clean code to everything else. The scanner hashed
+only what its own fetcher downloaded, so it couldn't see one, even on rendered pages: the
+headless browser ran the payload, but nobody looked at the bytes it received.
+
+**What changed**
+
+- The renderer keeps the body of every script the main frame downloaded (`2xx`, decoded),
+  under the URL the page asked for (redirects followed back to it, fragment dropped),
+  from Playwright's response events, with or without the address guard. Each body is
+  capped by `SENTINEL_MAX_SCRIPT_BYTES` and each page by 32 MiB; what doesn't fit is
+  counted. The fake renderer takes canned bodies.
+- `cloaking.check_bodies` compares each with the fetcher's body for the same URL: `match`;
+  otherwise one more download, then `differs` (the fetcher got its first body again),
+  `volatile` (it didn't: the script changes on every request) or `unchecked` (the second
+  download failed, or there was no fetcher body). Migration 0015 records the outcome, the
+  browser's SHA-384 and, for `differs`, the version on each `script_fetches` row; the CLI
+  (`browser vs fetcher: …` and a warning), `scan show --json` and the API show them, and
+  `sentinel_render_checks_total{outcome}` counts them.
+- A body that `differs` is recorded as a version the script serves (a pinned approval goes
+  back to `pending`; it isn't counted as a change of the script) and raises the new
+  `script.cloaked` finding instead of `script.changed`: the diff from the fetcher's body to
+  the browser's, the heuristics' verdicts on the browser's, `medium` by default, `high` with
+  hosts only the browser's body references, `low` when only comments or whitespace differ,
+  one step up on a payment page. It is raised on a page's first scan too, not again while
+  a finding for the same body is open or acknowledged, and never for an approved body (a
+  vendor that serves builds by user agent on purpose is accepted by approving the script).
+- The built-in explainer and `findings show` describe it. The fixture CDN can simulate
+  cloaking: a `NAME.browser.js` next to `NAME.js` is served instead of it to browsers only.
+- README: the Features row, the loop and diagram in "How it works", a walkthrough with real
+  output, the layout, the limitation line and "What I'd do next" (the item now asks only
+  for more vantage points). The threat model row is updated.
+
+**Checks**
+
+- `tests/test_cloaking.py` (SQLite and PostgreSQL 16): match; differs with the finding, its
+  versions and the explainer; one finding while open or acknowledged, again after
+  resolving, none after approving; cloaking and a real change in the same scan (two
+  findings, the change measured on the fetcher's body); volatile; a failed second download
+  and a fetcher that got no body (unchecked); whitespace only; sites that don't render; the
+  CLI and API. A real Chromium test: a CDN that serves the skimmer only to `Mozilla/` user
+  agents is caught as `critical` on a payment page, with one browser download and two
+  fetcher downloads.
+- `tests/test_render.py`: real Chromium keeps decoded bodies under the first URL of a
+  redirect, without the fragment, and skips a `404` and an iframe's scripts; the per-body
+  and per-page limits; bodies handed over by the address guard.
+- Real run against the fixture shop and CDN with headless Chromium: five scripts matched;
+  after dropping a skimmed `chat-ui.browser.js` on the CDN, `4 match, 1 differs` and a
+  `high` `script.cloaked` finding whose diff shows the card skimmer, while the scanner's
+  view reported `0 scripts changed`. The next scan recorded `differs` without a second
+  finding; after removing the file, `5 match` again. The output is in the README.
+
+**Known limitations**
+
+- Only rendered pages are checked, and the browser and the fetcher run from the same
+  network location on the same schedule, so cloaking keyed on address, region, first visit
+  or time of day isn't caught.
+- The fetcher downloads scripts after the browser rendered the pages; a release between
+  the two can show up as `differs` once.
+- `--fail-on` gates on the findings a scan raises, so while a `script.cloaked` finding is
+  open, later scans that still see the difference don't fail the gate again (the same rule
+  as for changes).

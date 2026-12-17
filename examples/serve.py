@@ -8,7 +8,9 @@ The shop (``fixture-site/``) and the CDN (``fixture-cdn/``) are different origin
 real shop and a vendor's CDN are. ``{{CDN}}`` in the shop's HTML is replaced with the CDN's
 origin, and HTML responses carry a few security headers so that scans have some to record.
 Files are read on every request, so editing a CDN file simulates a vendor shipping a new
-version.
+version. A ``NAME.browser.js`` next to a CDN's ``NAME.js`` is served instead of it to user
+agents that say they are a browser (``Mozilla/``), and only to them: a vendor whose copy
+is cloaked, so the scanner's own downloads get the clean one.
 
 Standard library only; tests import :func:`start` to run both servers on free ports.
 """
@@ -47,7 +49,13 @@ class _QuietHandler(SimpleHTTPRequestHandler):
 
 
 class _CdnHandler(_QuietHandler):
-    pass
+    def translate_path(self, path: str) -> str:
+        real = super().translate_path(path)
+        if real.endswith(".js") and "Mozilla/" in self.headers.get("User-Agent", ""):
+            cloaked = real[: -len(".js")] + ".browser.js"
+            if os.path.isfile(cloaked):
+                return cloaked
+        return real
 
 
 class _SiteHandler(_QuietHandler):
