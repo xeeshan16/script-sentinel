@@ -35,6 +35,12 @@ x-sentinel: &sentinel
     # Encrypts webhook URLs and secrets at rest: ID=BASE64 entries from
     # `sentinel webhooks keygen`, newest first. Empty stores them as given.
     SENTINEL_WEBHOOK_KEYS: ${SENTINEL_WEBHOOK_KEYS:-}
+    # Lets people sign in with tokens from an OpenID Connect issuer, next to API keys.
+    SENTINEL_OIDC_ISSUER: ${SENTINEL_OIDC_ISSUER:-}
+    SENTINEL_OIDC_AUDIENCE: ${SENTINEL_OIDC_AUDIENCE:-}
+    SENTINEL_OIDC_ROLE_MAP: ${SENTINEL_OIDC_ROLE_MAP:-}
+    SENTINEL_OIDC_ROLE_CLAIM: ${SENTINEL_OIDC_ROLE_CLAIM:-groups}
+    SENTINEL_OIDC_ACTOR_CLAIM: ${SENTINEL_OIDC_ACTOR_CLAIM:-email}
 
 services:
   postgres:

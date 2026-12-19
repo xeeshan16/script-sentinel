@@ -1765,3 +1765,57 @@ headless browser ran the payload, but nobody looked at the bytes it received.
 - `--fail-on` gates on the findings a scan raises, so while a `script.cloaked` finding is
   open, later scans that still see the difference don't fail the gate again (the same rule
   as for changes).
+
+## Maintenance (2026-12-19): people sign in with their identity provider
+
+From "What I'd do next": OIDC for people. The audit trail is the evidence that somebody
+approved a script, but the only actor the API knew was a key's name. A team sharing a key
+showed up as one name, and access ended when somebody remembered to revoke the key, not
+when the person left.
+
+**What changed**
+
+- With `SENTINEL_OIDC_ISSUER`, `SENTINEL_OIDC_AUDIENCE` and `SENTINEL_OIDC_ROLE_MAP` set,
+  the API accepts that issuer's JWTs next to API keys (`oidc.py`). Off by default; keys
+  work exactly as before. Half-configured settings stop the API with the reason.
+- Checks: asymmetric algorithms only and matched to the key's type, `iss`, `aud`, `exp` and
+  `sub` required, 30 seconds of leeway, no logout tokens, no RSA keys under 2048 bits. The
+  JWT handling is PyJWT's (a new dependency, on the `cryptography` the project already
+  uses); fetching the keys is ours, since PyJWT's client is synchronous.
+- Keys come from the discovery document or `SENTINEL_OIDC_JWKS_URL`, cached for five
+  minutes. An unknown key id refetches them at most once per 30 seconds, and concurrent
+  requests share one fetch. While the issuer is down, cached keys serve for up to an hour,
+  then tokens get `503`; API keys are unaffected.
+- Groups map to roles on every site or one (`operator@shop=shop-team`), and a person holds
+  all the roles their groups give. Each request works out where the person holds the role
+  its endpoint needs and reuses the site-scope rules of scoped keys. One difference: a site
+  they may read but not change answers `403` with the missing role, not `404`.
+- The actor is `oidc:` plus a claim (`email`, unless it is marked unverified). Key names
+  can't contain a colon, so neither can pass for the other.
+- Refused tokens count towards the failed-attempt throttle only when the signature doesn't
+  hold. New `sentinel_auth_failures_total` reasons: `claims` and `unavailable`.
+- `sentinel oidc check [--token-file FILE|-]` fetches the keys with the API's settings and
+  shows who a token names and which roles it gives.
+- `examples/oidc_issuer.py`, a toy issuer for the tests, CI and the README walkthrough.
+  Compose passes the settings through. README, configuration and threat model updated.
+
+**Checks**
+
+- `tests/test_oidc.py`: forged tokens (`none`, the public key as an HMAC secret, a
+  stripped or altered signature, another key under a published id, another issuer), tokens
+  that don't fit, rotation, withdrawal, 50 made-up key ids causing one fetch, 20 requests
+  at once sharing one, outages, broken providers and unusable keys, then per-site roles,
+  the audit trail and the throttle through the API on SQLite and PostgreSQL, and the CLI
+  against the example issuer.
+- Real run: `sentinel serve` on PostgreSQL 16 with the example issuer, including a key
+  rotation and the issuer going away. The output is in the README. A new CI step repeats
+  the main part.
+
+**Known limitations**
+
+- Tokens are checked, not revoked: a person keeps their access until the token expires, so
+  lifetimes should be short.
+- There is no login flow; a proxy or the provider's CLI gets the token. A browser sign-in
+  belongs with the triage UI.
+- It was tested against the example issuer and fake providers, not against a hosted
+  identity provider.

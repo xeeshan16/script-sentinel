@@ -24,7 +24,7 @@ Kafka), and a CSP builder suggests and checks a policy built from the approved i
 Evidence exports cover what a PCI DSS 6.4.3 / 11.6.1 assessment asks for, with a digest
 that can be rechecked against the hash-chained audit trail and an optional Ed25519
 signature from a key the database never holds. The REST API takes API keys
-with roles, and the service ships Prometheus metrics, OpenTelemetry traces, a Docker image
+with roles and, for people, tokens from your OpenID Connect provider, and the service ships Prometheus metrics, OpenTelemetry traces, a Docker image
 and a Compose stack that CI tests end to end.
 
 > **Status: complete.** Built in 14 daily milestones ([plan](docs/PLAN.md),
@@ -128,6 +128,7 @@ alerted anyone (`warn`).
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429` (per process, or across replicas). The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes, the throttle and shared limits: maintenance) |
+| Sign-in for people | With `SENTINEL_OIDC_ISSUER` set, the API also accepts JWTs from that OpenID Connect issuer, so the audit trail names the person (`oidc:alice@example.com`) and access ends when the provider says so. Groups map to roles, on every site or one (`operator@shop=shop-team`). Asymmetric signatures only, issuer, audience and expiry checked, keys found by discovery, cached and refetched on rotation at most once per 30 seconds. `sentinel oidc check` shows what a token would give. API keys keep working, also while the provider is down | ✅ maintenance |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, cloaking checks by outcome, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks, shared-limit fallbacks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
@@ -634,6 +635,21 @@ erDiagram
   someone decides otherwise; a test calls every such route with a scoped key. The scope is
   a flag plus a join table, so a key whose sites were all deleted reaches nothing (not
   everything), and a re-created site of the same name is a new site it doesn't reach.
+- **People are judged per request, by what their groups give them where.** A key has one
+  role; a person can read every site and operate one. So a token isn't reduced to a role:
+  the check works out on which sites the person holds the role this endpoint needs, and
+  the site-scope rules above take it from there. A site they may read but not change
+  answers `403` (they know it exists); one they can't read answers `404`, as for a key.
+  The actor is `oidc:` plus a claim, and key names can't contain a colon, so a key named
+  after someone never passes for them in the trail. An account without a mapped group gets
+  nothing, and the API refuses to start with an issuer but no audience or role map.
+- **The provider can't be flooded or take the API down with it.** Its keys are fetched on
+  first use and cached for five minutes. A token naming an unknown key triggers another
+  fetch, but at most one per 30 seconds however many made-up key ids arrive, and requests
+  that arrive together share it. If the provider is down, cached keys serve for up to an
+  hour; after that tokens get `503` and API keys still work. A refused token counts
+  towards the throttle below only if its signature doesn't hold: an expired token in a
+  forgotten tab shouldn't lock an office out.
 - **Guessing is throttled before it costs a query.** Failed attempts (malformed, unknown,
   revoked or expired keys) are counted per client address in a token bucket. Once an
   address has used up `SENTINEL_AUTH_FAILURE_BURST`, its requests get `429` with
@@ -2054,6 +2070,70 @@ sentinel_auth_failures_total{reason="throttled"} 2.0
 
 (A real run against PostgreSQL 16; the token is cut short.)
 
+#### Let people sign in with your identity provider
+
+A shared key tells an assessor which key approved a script, not who did. With an OpenID
+Connect issuer configured, the API also takes that issuer's tokens, and the audit trail
+names the person. `examples/oidc_issuer.py` is a toy issuer that signs a token for anyone
+who asks, to try it without an identity provider:
+
+```console
+$ python examples/oidc_issuer.py --port 9400 &
+$ export SENTINEL_OIDC_ISSUER=http://127.0.0.1:9400 SENTINEL_OIDC_AUDIENCE=script-sentinel
+$ export SENTINEL_OIDC_ROLE_MAP='admin=sec-admins; reader=engineering; operator@shop=shop-team'
+$ uv run sentinel serve --port 8090 &
+$ ALICE=$(curl -s 127.0.0.1:9400/token -d email=alice@example.com -d groups=sec-admins)
+$ BOB=$(curl -s 127.0.0.1:9400/token -d email=bob@example.com -d groups=engineering -d groups=shop-team)
+```
+
+`sentinel oidc check` fetches the issuer's keys with the API's settings and says what a
+token would give, without printing the token:
+
+```console
+$ uv run sentinel oidc check --token-file - <<< "$BOB"
+issuer    http://127.0.0.1:9400
+audience  script-sentinel
+key       ca863e5a  ES256
+actor     oidc:bob@example.com
+expires   2026-12-19 10:58:14Z
+role      reader on every site  (from 'engineering')
+role      operator on site shop  (from 'shop-team')
+```
+
+Bob reads every site and operates one. Alice is an admin, and her change carries her name:
+
+```console
+$ curl -s -X POST -H "authorization: Bearer $BOB" localhost:8090/v1/sites/shop/schedule/pause | jq -c '{site, paused}'
+{"site":"shop","paused":true}
+$ curl -s -X POST -H "authorization: Bearer $BOB" localhost:8090/v1/sites/blog/schedule/pause
+{"detail":"'oidc:bob@example.com' doesn't have the operator role on site 'blog'"}
+$ curl -s -X POST -H "authorization: Bearer $BOB" localhost:8090/v1/sites/shop/policies \
+    -H 'content-type: application/json' \
+    -d '{"kind":"origin","match":"https://js.psp.example","justification":"PSP."}'
+{"detail":"'oidc:bob@example.com' has these roles: reader, operator@shop; this needs admin"}
+$ curl -s -H "authorization: Bearer $ALICE" localhost:8090/v1/sites/shop/audit | jq -c '.events[0] | {seq, action, actor}'
+{"seq":1,"action":"policy.created","actor":"oidc:alice@example.com"}
+```
+
+A token made for another application is refused, and so is one signed with a key the
+issuer has since replaced:
+
+```console
+$ OTHER=$(curl -s 127.0.0.1:9400/token -d email=alice@example.com -d groups=sec-admins -d aud=wiki)
+$ curl -s -H "authorization: Bearer $OTHER" localhost:8090/v1/sites
+{"detail":"the token was issued for another application"}
+$ curl -s -X POST 127.0.0.1:9400/rotate
+$ curl -s -H "authorization: Bearer $ALICE" localhost:8090/v1/sites
+{"detail":"the token is signed with a key its issuer doesn't publish"}
+```
+
+(A real run against PostgreSQL 16; the last request came after the 30-second refresh
+cooldown.) For a real provider, set the issuer to the exact `iss` of its tokens, the
+audience to this service's client or API identifier, and the role claim to wherever it
+puts groups (`realm_access.roles` for Keycloak's realm roles, for example). The service
+doesn't run a login flow: a proxy such as oauth2-proxy or your provider's CLI gets the
+token.
+
 #### Share the limits between replicas
 
 Both limits are per API process by default. Two replicas on ports 8081 and 8082, with a
@@ -2173,6 +2253,12 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_AUTH_FAILURE_BURST` | `20` | Failed API key attempts (malformed, unknown, revoked or expired) a client address may make before its requests get `429`, per API process unless the limits are shared; `0` turns the throttle off. Behind a proxy, set uvicorn's `FORWARDED_ALLOW_IPS` to the proxy's address so the client's address is used |
 | `SENTINEL_AUTH_FAILURES_PER_MINUTE` | `4` | How fast a throttled address gets attempts back |
 | `SENTINEL_AUTH_FAILURE_MAX_CLIENTS` | `10000` | Client addresses the throttle tracks at once |
+| `SENTINEL_OIDC_ISSUER` | none | An OpenID Connect issuer whose tokens the API accepts next to API keys; must equal their `iss` exactly. HTTPS, except on localhost. Needs the next two |
+| `SENTINEL_OIDC_AUDIENCE` | none | Comma-separated audiences; a token's `aud` must name one |
+| `SENTINEL_OIDC_ROLE_MAP` | none | `ROLE[@SITE]=VALUE` entries separated by semicolons or newlines, matched against the role claim |
+| `SENTINEL_OIDC_ROLE_CLAIM` | `groups` | The claim listing a person's groups or roles; a dotted path reaches into nested claims |
+| `SENTINEL_OIDC_ACTOR_CLAIM` | `email` | The claim that names a person in the audit trail. Pick one people can't change themselves; an email marked unverified is refused |
+| `SENTINEL_OIDC_JWKS_URL` | none | Where the issuer's keys are, if it has no discovery document |
 | `SENTINEL_LIMIT_STORE` | `memory` | Where the CSP rate limit and the failed-key throttle count: `memory` (each API process its own) or `database` (one count shared by every replica, meant for PostgreSQL; each replica falls back to its own count while the database is unreachable) |
 | `SENTINEL_LIMIT_SYNC_SECONDS` | `1` | With the database store: how long a replica reuses its last read of an address before reading it again (`0`: every request). Failures on other replicas show up within this long |
 | `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
@@ -2251,7 +2337,7 @@ uv run pytest
 
 CI runs the same checks on Python 3.12 and 3.13 against SQLite, PostgreSQL 16 and a
 single-node Kafka 3.9 broker, builds the package, smoke-tests the CLI and API against
-PostgreSQL, the buffered and kafka ingest modes, scans the fixture site, and runs the
+PostgreSQL, signing in against the example issuer, the buffered and kafka ingest modes, scans the fixture site, and runs the
 worker end to end: a baseline tick, the vendor compromised mid-run, a `findings.raised`
 alert that the example receiver verifies after one `503` and a retry, and two workers
 racing for one due site, of which exactly one scans it. With Chromium installed, it renders
@@ -2350,6 +2436,7 @@ src/script_sentinel/
   explain.py        plain-language explanations: the facts, the built-in explainer, the
                     OpenAI-compatible LLM client, storage
   auth.py           API keys: issuing, revoking, checking, roles, site scopes
+  oidc.py           people's tokens: checks, the issuer's keys, the role map, the actor
   api/auth.py       the per-route role and site-scope checks, the throttle, the actor rule
   metrics.py        Prometheus metrics (bounded labels) and the ingest gauges
   telemetry.py      OpenTelemetry setup and the tracer the code uses
@@ -2362,6 +2449,7 @@ examples/
   csp-reports/      synthetic report-uri and Reporting API payloads
   csp_load.py       load generator for the report collector
   webhook_receiver.py  a receiver that verifies signatures (demo and CI)
+  oidc_issuer.py    a toy identity provider that signs tokens for anyone (demo and CI)
 scripts/e2e.sh      end-to-end test against the Compose stack (CI's e2e job)
 Dockerfile          the API, worker and CLI image (non-root)
 compose.yaml        PostgreSQL, migrations, API, worker; kafka and tracing profiles
@@ -2400,6 +2488,10 @@ knowing before you rely on it:
   attempt per sync interval. The throttle counts per address, so an attacker spread over
   many addresses gets `SENTINEL_AUTH_FAILURE_BURST` tries from each (guessing a 256-bit
   secret is hopeless anyway; the throttle is about load and noise).
+- **A person's token works until it expires.** The service checks tokens, it doesn't ask
+  the provider about each one, so removing someone from a group takes effect with their
+  next token. Keep token lifetimes short. Names in the trail are as trustworthy as the
+  claim behind them: if your provider reassigns email addresses, use `sub`.
 - **The address guard is opt-in outside Compose.** With it on, the headless browser's HTTP
   requests go through it, but a `<link rel=preconnect>` hint can still make Chromium open
   a TCP connection (no request is sent), and WebRTC isn't blocked; run the renderer on a
@@ -2411,7 +2503,6 @@ knowing before you rely on it:
   location (a probe that only renders and reports bodies), at varied times.
 - **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
   instead of keeping the keyring in the environment.
-- **OIDC for people**, so keys are left to machines.
 - **A small triage UI** over the API: the inventory, pending approvals, findings with their
   diffs, and the evidence report.
 

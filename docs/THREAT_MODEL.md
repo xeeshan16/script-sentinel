@@ -33,7 +33,7 @@ the service runs on, and the systems that receive its webhooks.
    pages without being noticed, and may attack the sentinel through the content it serves.
 2. **Anyone on the internet.** Can reach the CSP collector, which browsers call without
    credentials, and can post forged or flooding reports.
-3. **Someone holding a leaked API key**, of any role.
+3. **Someone holding a leaked API key or sign-in token**, of any role.
 4. **An insider with database write access.** Can change rows directly.
 5. **Someone who controls page content or a redirect** (an XSS on the monitored site, a
    compromised CMS), and tries to use the scanner to reach internal addresses.
@@ -51,7 +51,7 @@ flowchart LR
     end
     subgraph service["script-sentinel"]
         collector["CSP collector<br/>(no auth)"]
-        api["REST API<br/>(bearer keys, roles)"]
+        api["REST API<br/>(keys or OIDC tokens, roles)"]
         worker["Worker + scanner<br/>(+ renderer)"]
         db[("PostgreSQL")]
         kafka[["Kafka (optional)"]]
@@ -120,7 +120,8 @@ page HTML, script bodies, webhook responses and model output.
 | --- | --- | --- |
 | Guessing or stealing keys from the database | 256-bit random secrets; only a SHA-256 of the token is stored, compared in constant time (an unknown prefix is compared against a dummy); failed attempts are throttled per client address, and a throttled address gets `429` before any key is looked up | Keys are bearer tokens: a leaked key works until it expires or is revoked. The throttle is per API process unless `SENTINEL_LIMIT_STORE=database` (shared, each replica may allow one extra attempt per `SENTINEL_LIMIT_SYNC_SECONDS`), and per address, so many addresses get many tries (harmless against 256-bit secrets, but they still cost requests); behind a proxy it needs `FORWARDED_ALLOW_IPS`, or every client shares the proxy's address |
 | A key used beyond its purpose | Three roles, checked per route; a test walks every route so a new one can't ship without a role; keys can be limited to sites, and then another site (or a scan or finding of one) answers `404` like a missing one, lists show only the key's sites, and cross-site endpoints answer `403` unless explicitly made site-aware; a key whose sites are deleted reaches nothing; keys can only be created from the CLI, so no API key can mint another | Scopes are per site, not per page or per script; an unscoped key still sees every site. Downgrading past migration 0013 revokes scoped keys rather than widening them |
-| Writing someone else's name into the audit trail | The actor is the key's name; naming anyone else is a `422` | With `SENTINEL_AUTH_MODE=off` requests name their actor; the server warns when it starts that way |
+| Forged or misdirected sign-in tokens | Only with `SENTINEL_OIDC_ISSUER`. Asymmetric algorithms only, matched to the key's type, so `none` and a public key used as an HMAC secret are refused; the issuer, an audience and the expiry are required and checked, logout tokens are refused, RSA keys under 2048 bits are ignored; the issuer's documents are size-capped, fetched over HTTPS without following redirects, and the discovery document has to name the configured issuer; made-up key ids cause at most one fetch per 30 seconds; roles come only from mapped groups | Whoever controls the identity provider controls who is an admin here. Tokens are bearer tokens and aren't checked for revocation: they work until they expire. A key the issuer withdrew stays trusted for up to five minutes, or an hour while the issuer can't be reached |
+| Writing someone else's name into the audit trail | The actor is the key's name, or `oidc:` and a claim of the person's token, which no key name can imitate; naming anyone else is a `422`; an email the provider marks unverified is refused | With `SENTINEL_AUTH_MODE=off` requests name their actor; the server warns when it starts that way. The claim is only as good as the provider: one that reassigns addresses or lets people edit the claim blurs who acted (`SENTINEL_OIDC_ACTOR_CLAIM=sub` avoids it) |
 | Editing history in the database | The audit trail is hash-chained per site, and `audit verify` finds the first edited, removed or reordered event; evidence exports carry the head hash, and `evidence verify --against-db` finds a trail that was rebuilt or cut short since; exports can be signed with an Ed25519 key that never touches the database, and `evidence verify --public-key` refuses unsigned copies and copies signed by any other key | Unsigned exports can still be rebuilt by someone who can rewrite the database and every stored export. A signing key on the API host is only as safe as that host: whoever controls it can sign a rebuilt export, so sign from a separate machine or job when the API's operators are among those you guard against. There is no timestamping or transparency log, so a stolen key can sign back-dated exports; rotate it and have assessors note which key ids they accept |
 | Stopping alerts | Alerts are written in the scan's own transaction and delivered at least once with leases and fencing; failed scans alert after a streak, and schedules show 11.6.1 overdue sites | An attacker with database access can delete outbox rows. Watch the worker's metrics and `/v1/schedules` from outside |
 | Webhook forgery | Standard Webhooks HMAC-SHA256 signatures with a timestamp and a stable `webhook-id` for deduplication; secrets are shown once and can be rotated | See the next row for how the secrets are stored |
@@ -140,7 +141,8 @@ Evidence exports never include webhook URLs or secrets.
 - Keep `SENTINEL_AUTH_MODE=api_key`. Give each client its own key with the smallest role,
   only the sites it needs (`--site`) and an expiry; revoke keys you no longer use. Behind a
   reverse proxy, set `FORWARDED_ALLOW_IPS` so the failed-attempt throttle sees client
-  addresses. With more than one API replica, set `SENTINEL_LIMIT_STORE=database` so the
+  addresses. Have people sign in through your identity provider (`SENTINEL_OIDC_ISSUER`)
+  with short-lived tokens, and leave keys to machines. With more than one API replica, set `SENTINEL_LIMIT_STORE=database` so the
   throttle and the CSP rate limit count once for all of them.
 - Change the database password, keep PostgreSQL off the public network, and back up the
   database and the evidence exports to different places.

@@ -163,6 +163,49 @@ jobs:
             | jq -e '.groups_new == 0 and .groups_updated == 2'
           .venv/bin/sentinel csp violations shop --json | jq -e '.total_reports == 7'
 
+      - name: Smoke test signing in with an identity provider
+        env:
+          SENTINEL_DATABASE_URL: ${{ env.SENTINEL_TEST_DATABASE_URL }}
+          SENTINEL_OIDC_ISSUER: http://127.0.0.1:9400
+          SENTINEL_OIDC_AUDIENCE: script-sentinel
+          SENTINEL_OIDC_ROLE_MAP: admin=sec-admins; reader=engineering; operator@shop=shop-team
+        run: |
+          .venv/bin/sentinel db downgrade base
+          .venv/bin/sentinel db upgrade
+          .venv/bin/sentinel sites add shop --origin https://shop.example.com
+          .venv/bin/sentinel sites add blog --origin https://blog.example.com
+          .venv/bin/python examples/oidc_issuer.py --port 9400 &
+          issuer=$!
+          .venv/bin/sentinel serve --port 8080 &
+          server=$!
+          trap 'kill "$server" "$issuer" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
+          mint() { curl -sf 127.0.0.1:9400/token "$@"; }
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          alice=$(mint -d email=alice@example.com -d groups=sec-admins)
+          bob=$(mint -d email=bob@example.com -d groups=engineering -d groups=shop-team)
+          other=$(mint -d email=alice@example.com -d groups=sec-admins -d aud=wiki)
+          .venv/bin/sentinel oidc check --token-file - --json <<< "$bob" \
+            | jq -e '.token.actor == "oidc:bob@example.com"
+                     and (.token.roles | map([.role, .site])) == [["reader", null], ["operator", "shop"]]'
+          # Bob reads every site, operates one and administers none.
+          curl -sf -H "authorization: Bearer $bob" localhost:8080/v1/sites | jq -e '.sites | length == 2'
+          test "$(code -X POST -H "authorization: Bearer $bob" localhost:8080/v1/sites/shop/schedule/pause)" = 200
+          test "$(code -X POST -H "authorization: Bearer $bob" localhost:8080/v1/sites/blog/schedule/pause)" = 403
+          policy='{"kind": "origin", "match": "https://js.psp.example", "justification": "Our PSP"}'
+          test "$(code -X POST -H "authorization: Bearer $bob" localhost:8080/v1/sites/shop/policies \
+            -H 'content-type: application/json' -d "$policy")" = 403
+          # Alice's change is in the audit trail under her name.
+          test "$(code -X POST -H "authorization: Bearer $alice" localhost:8080/v1/sites/shop/policies \
+            -H 'content-type: application/json' -d "$policy")" = 201
+          curl -sf -H "authorization: Bearer $alice" localhost:8080/v1/sites/shop/audit \
+            | jq -e '.events[0].actor == "oidc:alice@example.com"'
+          # A token for another application is refused; with the issuer gone, keys still work.
+          test "$(code -H "authorization: Bearer $other" localhost:8080/v1/sites)" = 401
+          kill "$issuer"
+          key=$(.venv/bin/sentinel keys create smoke-oidc --role reader --token-only)
+          test "$(code -H "authorization: Bearer $key" localhost:8080/v1/sites)" = 200
+
       - name: Smoke test buffered and Kafka ingest
         env:
           SENTINEL_DATABASE_URL: ${{ env.SENTINEL_TEST_DATABASE_URL }}
