@@ -309,7 +309,8 @@ _ACTOR = Field(
     min_length=1,
     max_length=128,
     description="Who is making the change, recorded in the audit trail. With an API key "
-    "the actor is the key's name, and this may only repeat it; with SENTINEL_AUTH_MODE=off "
+    "the actor is the key's name, with a person's token who they are, and this may only "
+    "repeat it; with SENTINEL_AUTH_MODE=off "
     "it is required.",
     examples=["alice@example.com"],
 )

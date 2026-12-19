@@ -18,8 +18,8 @@ from script_sentinel.sri import integrity_value
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
 
-def _load_serve() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("fixture_serve", EXAMPLES / "serve.py")
+def _load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"example_{name}", EXAMPLES / f"{name}.py")
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -28,7 +28,7 @@ def _load_serve() -> ModuleType:
     return module
 
 
-serve = _load_serve()
+serve = _load("serve")
 
 
 @pytest.fixture

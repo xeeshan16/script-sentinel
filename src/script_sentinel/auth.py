@@ -45,11 +45,13 @@ _RANK = {ApiKeyRole.READER: 0, ApiKeyRole.OPERATOR: 1, ApiKeyRole.ADMIN: 2}
 
 
 class AuthError(Exception):
-    """A request's credentials were missing or not accepted. ``reason`` is a metric label."""
+    """A request's credentials were missing or not accepted. ``reason`` is a metric label;
+    ``counted`` is whether it counts against the client address as a failed attempt."""
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str, *, counted: bool = True) -> None:
         super().__init__(message)
         self.reason = reason
+        self.counted = counted
 
 
 def allows(role: ApiKeyRole, needed: ApiKeyRole) -> bool:

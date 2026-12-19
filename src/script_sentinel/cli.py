@@ -9,11 +9,12 @@ import getpass
 import json
 import math
 import signal as os_signal
+import sys
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -32,6 +33,7 @@ from script_sentinel import (
     findings,
     heuristics,
     limitstore,
+    oidc,
     outbox,
     scanner,
     schedule,
@@ -205,6 +207,7 @@ def serve(
 
     settings = Settings()
     _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
+    _oidc_config(settings)  # so does a half-configured identity provider
     provider = configure_tracing(settings)
     if settings.auth_mode == "off":
         typer.secho(
@@ -3570,6 +3573,109 @@ def keys_revoke(
         typer.echo(json.dumps(out, indent=2))
     else:
         typer.echo(f"revoked key {out['name']!r} at {out['revoked_at']}")
+
+
+# --- Signing people in --------------------------------------------------------------------
+
+oidc_app = typer.Typer(
+    help="Check the identity provider people sign in with (SENTINEL_OIDC_ISSUER).",
+    no_args_is_help=True,
+)
+app.add_typer(oidc_app, name="oidc")
+
+
+def _oidc_config(settings: Settings | None = None) -> oidc.OidcConfig | None:
+    """The configured provider; a configuration error exits 2 with the reason."""
+    try:
+        return (settings or Settings()).oidc_config()
+    except oidc.OidcConfigError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+
+
+@oidc_app.command("check")
+def oidc_check(
+    token_file: Annotated[
+        str | None,
+        typer.Option(
+            "--token-file",
+            metavar="FILE",
+            help="Also check this token, as the API would ('-' reads it from stdin).",
+        ),
+    ] = None,
+    as_json: JsonOutput = False,
+) -> None:
+    """Fetch the issuer's keys with the API's settings, and optionally check a token: who it
+    names in the audit trail and which roles it gives.
+
+    Exits 1 when the keys can't be fetched, or the token is refused or gives no role. The
+    token is never printed.
+    """
+    config = _oidc_config()
+    if config is None:
+        typer.secho("error: SENTINEL_OIDC_ISSUER is not set", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2)
+    token: str | None = None
+    if token_file is not None:
+        try:
+            raw = sys.stdin.read() if token_file == "-" else Path(token_file).read_text("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            typer.secho(f"error: cannot read the token: {exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from None
+        token = raw.strip()
+
+    async def work() -> tuple[list[dict[str, Any]], oidc.Identity | None]:
+        verifier = oidc.TokenVerifier(config)
+        try:
+            keys = await verifier.keys.describe()
+            return keys, await verifier.verify(token) if token is not None else None
+        finally:
+            await verifier.aclose()
+
+    try:
+        keys, identity = asyncio.run(work())
+    except (oidc.ProviderUnavailableError, auth.AuthError) as exc:
+        what = "token refused" if isinstance(exc, auth.AuthError) else "can't fetch the keys"
+        typer.secho(f"error: {what}: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        out: dict[str, Any] = {
+            "issuer": config.issuer,
+            "audiences": list(config.audiences),
+            "keys": keys,
+        }
+        if identity is not None:
+            out["token"] = {
+                "actor": identity.actor,
+                "subject": identity.subject,
+                "expires_at": _ts(datetime.fromtimestamp(identity.expires_at, UTC)),
+                "roles": [
+                    {"role": g.role.value, "site": g.site, "from": g.value} for g in identity.grants
+                ],
+            }
+        typer.echo(json.dumps(out, indent=2))
+    else:
+        typer.echo(f"issuer    {config.issuer}")
+        typer.echo(f"audience  {', '.join(config.audiences)}")
+        for key in keys:
+            kind = key["alg"] or key["crv"] or key["kty"]
+            typer.echo(f"key       {key['kid'] or '(no key id)'}  {kind}")
+        if identity is not None:
+            until = datetime.fromtimestamp(identity.expires_at, UTC)
+            typer.echo(f"actor     {identity.actor}")
+            typer.echo(f"expires   {until:%Y-%m-%d %H:%M:%S}Z")
+            for g in identity.grants:
+                where = f"site {g.site}" if g.site else "every site"
+                typer.echo(f"role      {g.role.value} on {where}  (from {g.value!r})")
+    if identity is not None and not identity.grants:
+        typer.secho(
+            f"nothing in the token's {config.role_claim!r} claim is in SENTINEL_OIDC_ROLE_MAP: "
+            "this person can sign in but not do anything",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
 
 # --- Shared rate limits -------------------------------------------------------------------

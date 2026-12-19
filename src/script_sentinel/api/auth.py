@@ -1,4 +1,5 @@
-"""API key checks for the REST API (see :mod:`script_sentinel.auth`).
+"""Who is calling the REST API: API keys (:mod:`script_sentinel.auth`) and people's tokens
+(:mod:`script_sentinel.oidc`, with ``SENTINEL_OIDC_ISSUER``).
 
 Every ``/v1`` endpoint declares the role it needs by taking a :data:`Reader`,
 :data:`Operator` or :data:`Admin` parameter; the CSP report collector is the one public
@@ -24,6 +25,11 @@ A site-scoped key (``sentinel keys create --site``) reaches:
   handlers show it only its sites (``Principal.reaches`` / ``Principal.check``);
 * nothing else: an endpoint that spans every site (creating sites, webhooks, deliveries,
   the ingest status) answers ``403``.
+
+People's roles come from their groups and can differ per site, so a token is judged per
+request: it reaches the sites where the person holds the role the endpoint needs. A site
+they can read but not change answers ``403``; one they can't read, ``404``. A refused token
+counts as a failed attempt only if its signature doesn't hold.
 """
 
 from __future__ import annotations
@@ -40,6 +46,13 @@ from script_sentinel import auth
 from script_sentinel.config import Settings
 from script_sentinel.db.models import ApiKeyRole
 from script_sentinel.metrics import AUTH_FAILURES
+from script_sentinel.oidc import (
+    Identity,
+    ProviderUnavailableError,
+    TokenVerifier,
+    describe_grants,
+    looks_like_jwt,
+)
 from script_sentinel.ratelimit import AttemptThrottle, retry_after
 from script_sentinel.sites import NotFoundError
 
@@ -64,27 +77,41 @@ SITE_ROUTES = "/v1/sites/{name}"
 @dataclass(frozen=True, slots=True)
 class Principal:
     """Who is calling. ``name`` is None when authentication is off; ``sites`` is None for
-    a key that reaches every site, otherwise the names of the sites it reaches."""
+    a caller that reaches every site, otherwise the names of the sites it reaches with
+    ``role``. ``readable`` is the same for what a person may read (a key's one role covers
+    all its sites, so there it is ``sites``)."""
 
     name: str | None
     role: ApiKeyRole
     sites: frozenset[str] | None = None
+    readable: frozenset[str] | None = None
+    person: bool = False
 
     def reaches(self, site: str) -> bool:
         return self.sites is None or site in self.sites
 
+    def describe(self) -> str:
+        return f"{self.name!r}" if self.person else f"the API key {self.name!r}"
+
     def check(self, site: str, missing: str) -> None:
-        """Raise ``NotFoundError(missing)`` unless the key reaches ``site``: an object in
-        another site looks exactly like one that doesn't exist."""
-        if not self.reaches(site):
-            AUTH_FAILURES.labels("forbidden").inc()
-            raise NotFoundError(missing)
+        """Raise ``NotFoundError(missing)`` unless the caller reaches ``site``: an object in
+        another site looks exactly like one that doesn't exist. A person who may read the
+        site already knows it does, so they are told which role they lack."""
+        if self.reaches(site):
+            return
+        AUTH_FAILURES.labels("forbidden").inc()
+        if self.person and (self.readable is None or site in self.readable):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                f"{self.name!r} doesn't have the {self.role.value} role on site {site!r}",
+            )
+        raise NotFoundError(missing)
 
     def actor(self, claimed: str | None) -> str:
         """The actor to record for a change.
 
-        With a key it is the key's name; a request may repeat it but not name someone
-        else. With authentication off the request has to name one.
+        With a key it is the key's name, with a token the person; a request may repeat it
+        but not name someone else. With authentication off the request has to name one.
         """
         if self.name is None:
             if not claimed:
@@ -96,8 +123,8 @@ class Principal:
         if claimed is not None and claimed != self.name:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
-                f"the actor is the API key's name ({self.name!r}); leave actor out or "
-                "send the same name",
+                f"the actor is {'you' if self.person else "the API key's name"} "
+                f"({self.name!r}); leave actor out or send the same name",
             )
         return self.name
 
@@ -113,7 +140,8 @@ def _refuse(reason: str, message: str) -> HTTPException:
 def _bearer(request: Request) -> str:
     header = request.headers.get("authorization")
     if not header:
-        raise _refuse("missing", "this endpoint needs an API key: 'Authorization: Bearer <key>'")
+        wanted = "an API key" if request.app.state.oidc is None else "an API key or a token"
+        raise _refuse("missing", f"this endpoint needs {wanted}: 'Authorization: Bearer <key>'")
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise auth.AuthError("malformed", "use 'Authorization: Bearer <key>'")
@@ -139,7 +167,11 @@ async def _throttled(throttle: AttemptThrottle, address: str) -> HTTPException |
 
 # Declares the scheme in the OpenAPI document (the docs get an "Authorize" button); the
 # header itself is read by _bearer, which tells a missing header from a malformed one.
-_SCHEME = HTTPBearer(auto_error=False, description="An API key from `sentinel keys create`.")
+_SCHEME_HELP = (
+    "An API key from `sentinel keys create`, or (with SENTINEL_OIDC_ISSUER) a token from "
+    "your identity provider."
+)
+_SCHEME = HTTPBearer(auto_error=False, description=_SCHEME_HELP)
 _Credentials = Annotated[HTTPAuthorizationCredentials | None, Depends(_SCHEME)]
 
 
@@ -153,9 +185,52 @@ def _check_scope(request: Request, who: Principal) -> None:
         AUTH_FAILURES.labels("forbidden").inc()
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            f"the API key {who.name!r} is limited to some sites; this endpoint covers every "
-            "site and needs a key that isn't",
+            f"{who.describe()} is limited to some sites; this endpoint covers every "
+            f"site and needs {'a role on all of them' if who.person else "a key that isn't"}",
         )
+
+
+async def _key(request: Request, token: str, needed: ApiKeyRole) -> Principal:
+    async with request.app.state.sessionmaker() as session, session.begin():
+        key = await auth.authenticate(session, token)
+        name, role = key.name, key.role
+        sites = await auth.key_sites(session, key)
+    if not auth.allows(role, needed):
+        AUTH_FAILURES.labels("forbidden").inc()
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"the API key {name!r} has the {role.value} role; this needs {needed.value}",
+        )
+    return Principal(name, role, sites, readable=sites)
+
+
+def _person(identity: Identity, needed: ApiKeyRole) -> Principal:
+    sites = identity.sites(needed)
+    readable = identity.sites(ApiKeyRole.READER)
+    if sites is not None and not sites:
+        AUTH_FAILURES.labels("forbidden").inc()
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"{identity.actor!r} has these roles: {describe_grants(identity.grants)}; "
+            f"this needs {needed.value}",
+        )
+    return Principal(identity.actor, needed, sites, readable=readable, person=True)
+
+
+async def _authenticate(request: Request, needed: ApiKeyRole) -> Principal:
+    token = _bearer(request)
+    verifier: TokenVerifier | None = request.app.state.oidc
+    if verifier is None or token.startswith(auth.TOKEN_PREFIX) or not looks_like_jwt(token):
+        return await _key(request, token, needed)
+    try:
+        return _person(await verifier.verify(token), needed)
+    except ProviderUnavailableError as exc:
+        AUTH_FAILURES.labels("unavailable").inc()
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "the identity provider can't be reached to check this token; try again later",
+            headers={"Retry-After": retry_after(exc.retry_after)},
+        ) from exc
 
 
 def require(
@@ -170,25 +245,14 @@ def require(
         if throttle is not None and (refused := await _throttled(throttle, address)) is not None:
             raise refused
         try:
-            token = _bearer(request)
-            async with request.app.state.sessionmaker() as session, session.begin():
-                key = await auth.authenticate(session, token)
-                name, role = key.name, key.role
-                sites = await auth.key_sites(session, key)
+            principal = await _authenticate(request, needed)
         except auth.AuthError as exc:
-            if throttle is not None:
+            if throttle is not None and exc.counted:
                 await throttle.fail(address)
             raise _refuse(exc.reason, str(exc)) from exc
-        if not auth.allows(role, needed):
-            AUTH_FAILURES.labels("forbidden").inc()
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                f"the API key {name!r} has the {role.value} role; this needs {needed.value}",
-            )
-        principal = Principal(name, role, sites)
-        if sites is not None:
+        if principal.sites is not None:
             _check_scope(request, principal)
-        trace.get_current_span().set_attribute("enduser.id", name)
+        trace.get_current_span().set_attribute("enduser.id", principal.name or "")
         return principal
 
     dependency.__name__ = f"require_{needed.value}"

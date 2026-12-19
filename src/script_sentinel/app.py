@@ -28,6 +28,7 @@ from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
 from script_sentinel.limitstore import SharedBuckets, SharedFailureThrottle, SharedRateLimiter
 from script_sentinel.metrics import INGEST, exposition
+from script_sentinel.oidc import TokenVerifier
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
@@ -94,10 +95,11 @@ def create_app(
     publisher: Publisher | None = None,
     renderer: Renderer | None = None,
     explainer: Explainer | None = None,
+    oidc_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Build the app. ``transport`` replaces the network for page fetches, ``publisher``
     the Kafka producer in kafka mode, and ``renderer`` and ``explainer`` the configured
-    ones (tests)."""
+    ones; ``oidc_transport`` replaces the network to the identity provider (tests)."""
     settings = settings or Settings()
     limits = settings.fetch_limits()
     if renderer is None:
@@ -108,6 +110,10 @@ def create_app(
     evidence_signer = settings.make_evidence_signer()
     # Likewise for the keys that seal webhook URLs and secrets.
     webhook_keyring = settings.webhook_keyring()
+    # The issuer's keys are fetched on first use, so the API starts (and takes API keys)
+    # while the identity provider is down.
+    oidc_config = settings.oidc_config()
+    oidc = TokenVerifier(oidc_config, oidc_transport) if oidc_config is not None else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -132,6 +138,8 @@ def create_app(
             if renderer is not None:
                 await renderer.aclose()
             await explainer.aclose()
+            if oidc is not None:
+                await oidc.aclose()
             await engine.dispose()
 
     app = FastAPI(
@@ -154,6 +162,7 @@ def create_app(
     app.state.explainer = explainer
     app.state.evidence_signer = evidence_signer
     app.state.webhook_keyring = webhook_keyring
+    app.state.oidc = oidc
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
     app.state.auth_throttle = (
         FailureThrottle(

@@ -136,7 +136,7 @@ async def remove_policy(
             min_length=1,
             max_length=128,
             description="Who is making the change, when SENTINEL_AUTH_MODE is off. With "
-            "an API key the actor is the key's name.",
+            "an API key the actor is the key's name, with a person's token who they are.",
         ),
     ] = None,
 ) -> PolicyChangeOut:

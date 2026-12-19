@@ -28,6 +28,7 @@ dependencies = [
     "prometheus-client>=0.21",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
+    "pyjwt[crypto]>=2.10",
     "sqlalchemy[asyncio]>=2.0.36",
     "typer>=0.15",
     "uvicorn>=0.32",

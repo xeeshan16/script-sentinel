@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
     from script_sentinel.netguard import AddressGuard
+    from script_sentinel.oidc import OidcConfig
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
     from script_sentinel.sealing import Keyring
@@ -49,7 +50,8 @@ class Settings(BaseSettings):
         default="api_key",
         description="api_key: every /v1 request except the CSP report collector needs "
         "'Authorization: Bearer <key>' (create keys with `sentinel keys create`), and the "
-        "audit trail's actor is the key's name. off: no authentication, and changes name "
+        "audit trail's actor is the key's name (with SENTINEL_OIDC_ISSUER, people's tokens "
+        "work too). off: no authentication, and changes name "
         "their actor in the request (only for local trials).",
     )
     auth_failure_burst: int = Field(
@@ -66,6 +68,47 @@ class Settings(BaseSettings):
         gt=0,
         le=100_000,
         description="How fast a throttled address gets failed attempts back.",
+    )
+    oidc_issuer: str | None = Field(
+        default=None,
+        max_length=512,
+        description="An OpenID Connect issuer whose tokens the API accepts next to API keys, "
+        "so people sign in as themselves (e.g. https://login.example.com/realms/eng). It "
+        "must equal the tokens' iss claim exactly.",
+    )
+    oidc_audience: str = Field(
+        default="",
+        max_length=2048,
+        description="Comma-separated audiences; a token's aud claim must name one of them. "
+        "Required with an issuer.",
+    )
+    oidc_role_map: str = Field(
+        default="",
+        max_length=16_384,
+        description="Who gets which role: ROLE[@SITE]=VALUE entries separated by semicolons "
+        "or newlines, matched against the role claim's values, e.g. 'admin=sec-admins; "
+        "reader=engineering; operator@shop=shop-team'. Required with an issuer.",
+    )
+    oidc_role_claim: str = Field(
+        default="groups",
+        min_length=1,
+        max_length=256,
+        description="The claim that lists a person's groups or roles; a dotted path reaches "
+        "into nested claims (realm_access.roles for Keycloak).",
+    )
+    oidc_actor_claim: str = Field(
+        default="email",
+        min_length=1,
+        max_length=256,
+        description="The claim that names a person in the audit trail, as 'oidc:<value>'. "
+        "Pick one people can't change themselves; sub is the only one the standard "
+        "promises never to reassign.",
+    )
+    oidc_jwks_url: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Where the issuer's signing keys are, for one without a discovery "
+        "document (default: the jwks_uri it names).",
     )
     auth_failure_max_clients: int = Field(
         default=10_000,
@@ -494,6 +537,32 @@ class Settings(BaseSettings):
         except (OSError, UnicodeDecodeError) as exc:
             raise KeyringError(f"cannot read the webhook keys file {path}: {exc}") from None
         return Keyring.parse(text)
+
+    def oidc_config(self) -> OidcConfig | None:
+        """How to check people's tokens, or None to accept API keys only. Raises
+        OidcConfigError, so a half-configured issuer fails at startup."""
+        from script_sentinel.oidc import OidcConfig, OidcConfigError, parse_role_map, split_list
+
+        # Empty counts as unset, so Compose can pass ${SENTINEL_OIDC_ISSUER:-} through.
+        if not self.oidc_issuer:
+            if self.oidc_audience or self.oidc_role_map:
+                raise OidcConfigError(
+                    "SENTINEL_OIDC_AUDIENCE and SENTINEL_OIDC_ROLE_MAP need SENTINEL_OIDC_ISSUER"
+                )
+            return None
+        if self.auth_mode == "off":
+            raise OidcConfigError(
+                "SENTINEL_OIDC_ISSUER has no effect with SENTINEL_AUTH_MODE=off, which lets "
+                "everyone in; use api_key"
+            )
+        return OidcConfig(
+            issuer=self.oidc_issuer,
+            audiences=split_list(self.oidc_audience),
+            grants=parse_role_map(self.oidc_role_map),
+            role_claim=self.oidc_role_claim,
+            actor_claim=self.oidc_actor_claim,
+            jwks_url=self.oidc_jwks_url or None,
+        )
 
     def fetch_limits(self) -> FetchLimits:
         from script_sentinel.fetch import FetchLimits
