@@ -78,7 +78,8 @@ jobs:
         run: uv run mypy
 
       - name: Test
-        run: uv run pytest --cov --cov-report=term --cov-fail-under=95
+        # One process per core; each gets its own PostgreSQL database (tests/testdb.py).
+        run: uv run pytest -n auto --cov --cov-report=term --cov-fail-under=95
 
       - name: Build
         run: uv build

@@ -2332,8 +2332,13 @@ uv run pytest --cov
 export SENTINEL_TEST_DATABASE_URL=postgresql+asyncpg://sentinel:sentinel@localhost:5432/sentinel
 export SENTINEL_TEST_KAFKA_BOOTSTRAP=localhost:9092
 uv run playwright install chromium && export SENTINEL_TEST_BROWSER=1
-uv run pytest
+uv run pytest -n auto
 ```
+
+Each test process migrates once: SQLite into a template file that every test copies, and
+PostgreSQL into its own database (`sentinel_gw0`, `sentinel_gw1`, … under `-n`, created
+next to the configured one, so the role needs `CREATEDB`) that is truncated between tests.
+The migrations themselves are tested in `tests/test_migrations.py`.
 
 CI runs the same checks on Python 3.12 and 3.13 against SQLite, PostgreSQL 16 and a
 single-node Kafka 3.9 broker, builds the package, smoke-tests the CLI and API against
