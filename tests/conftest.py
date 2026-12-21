@@ -18,10 +18,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from script_sentinel.app import create_app
 from script_sentinel.config import Settings
 from script_sentinel.db import make_engine, make_sessionmaker, migrate
+from tests import testdb
 
 # Integration tests against real PostgreSQL run when this is set (CI sets it); otherwise
-# the same tests run against SQLite only.
-POSTGRES_URL = os.environ.get("SENTINEL_TEST_DATABASE_URL")
+# the same tests run against SQLite only. Under pytest-xdist each worker gets its own
+# database next to the configured one (sentinel_gw0, sentinel_gw1, ...).
+_POSTGRES_BASE_URL = os.environ.get("SENTINEL_TEST_DATABASE_URL")
+POSTGRES_URL = (
+    testdb.worker_url(_POSTGRES_BASE_URL, os.environ.get("PYTEST_XDIST_WORKER"))
+    if _POSTGRES_BASE_URL
+    else None
+)
 
 
 _SPANS = InMemorySpanExporter()
@@ -50,27 +57,49 @@ def _auth_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SENTINEL_AUTH_MODE", "off")
 
 
+@pytest.fixture(scope="session")
+def _sqlite_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A SQLite file migrated to head once per session, copied for every test."""
+    path = tmp_path_factory.mktemp("template") / "sentinel.db"
+    migrate.upgrade(f"sqlite+aiosqlite:///{path}")
+    return path
+
+
+def _fresh_sqlite(template: Path, tmp_path: Path) -> str:
+    target = tmp_path / "sentinel.db"
+    testdb.copy_sqlite(template, target)
+    return f"sqlite+aiosqlite:///{target}"
+
+
 @pytest.fixture
-def sqlite_url(tmp_path: Path) -> str:
+def sqlite_url(_sqlite_template: Path, tmp_path: Path) -> str:
     """A migrated, empty SQLite database file."""
-    url = f"sqlite+aiosqlite:///{tmp_path / 'sentinel.db'}"
-    migrate.upgrade(url)
-    return url
+    return _fresh_sqlite(_sqlite_template, tmp_path)
+
+
+@pytest.fixture(scope="session")
+def _postgres_database() -> str:
+    """This process's PostgreSQL database, created if needed and migrated to head."""
+    if not POSTGRES_URL or not _POSTGRES_BASE_URL:
+        pytest.skip("set SENTINEL_TEST_DATABASE_URL to run PostgreSQL integration tests")
+    testdb.create_database(_POSTGRES_BASE_URL, POSTGRES_URL)
+    testdb.rebuild_postgres(POSTGRES_URL)
+    return POSTGRES_URL
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
-def database_url(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
-    """A migrated, empty database: SQLite always, PostgreSQL when configured."""
+def database_url(request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    """A migrated, empty database: SQLite always, PostgreSQL when configured.
+
+    Both start from a schema migrated once per session: SQLite copies a template file and
+    PostgreSQL truncates every table. The migrations themselves are exercised in
+    test_migrations.py; a test that leaves PostgreSQL off head gets it rebuilt.
+    """
     if request.param == "sqlite":
-        url = f"sqlite+aiosqlite:///{tmp_path / 'sentinel.db'}"
-        migrate.upgrade(url)
-        yield url
-        return
-    if not POSTGRES_URL:
-        pytest.skip("set SENTINEL_TEST_DATABASE_URL to run PostgreSQL integration tests")
-    migrate.downgrade(POSTGRES_URL, "base")
-    migrate.upgrade(POSTGRES_URL)
-    yield POSTGRES_URL
+        return _fresh_sqlite(request.getfixturevalue("_sqlite_template"), tmp_path)
+    url: str = request.getfixturevalue("_postgres_database")
+    testdb.reset_postgres(url)
+    return url
 
 
 @pytest.fixture
