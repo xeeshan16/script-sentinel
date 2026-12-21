@@ -1819,3 +1819,40 @@ when the person left.
   belongs with the triage UI.
 - It was tested against the example issuer and fake providers, not against a hosted
   identity provider.
+
+## Maintenance (2026-12-21): the test suite runs in a fraction of the time
+
+CI's check job had grown to about 21 of its 25-minute limit, 16 minutes of it in pytest,
+so the next feature would have pushed it over.
+
+**Where the time went**
+
+- A local run with `--durations=0` (SQLite, PostgreSQL 16 and headless Chromium, no
+  coverage) took 430 s, and 300 s of that was fixture setup: every test that asked for a
+  database ran all fifteen migrations, and on PostgreSQL a full downgrade to `base` first.
+
+**What changed**
+
+- `tests/testdb.py`: SQLite is migrated once per process into a template file that each test
+  copies with SQLite's backup API. PostgreSQL is migrated once into the process's database
+  and truncated between tests (`TRUNCATE … RESTART IDENTITY CASCADE`, with a 10 s lock
+  timeout so a leaked connection fails a test instead of hanging it). If a test leaves the
+  schema off the head revision, as the migration tests can, the schema is dropped and
+  rebuilt before the next test. The migrations keep their own tests in `test_migrations.py`.
+- Under pytest-xdist each worker uses its own database next to the configured one
+  (`sentinel_gw0`, `sentinel_gw1`, …), created on first use. CI runs `pytest -n auto`.
+- New dev dependency: `pytest-xdist`. The README's development section says how to run it.
+
+**Measured**
+
+- Locally on 2 cores: 430 s before, 147 s with the new fixtures (setup 300 s → 27 s),
+  83–86 s with `-n 2`, 136 s with `-n 2` and coverage. Every run passed (1,562 passed,
+  2 skipped; the Kafka test needs a broker).
+- CI on 03cb780: the test step took 2:04 (3.12) and 1:43 (3.13) on 4 workers, down from
+  about 16 minutes. The check jobs finished in about 6 minutes instead of 21. 1,563 passed,
+  1 skipped, coverage 99.84%, gate 95%.
+
+**Left as is**
+
+- The smoke steps after the tests take about 3 minutes; they start real servers and are
+  worth their time.
