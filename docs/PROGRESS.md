@@ -1856,3 +1856,56 @@ so the next feature would have pushed it over.
 
 - The smoke steps after the tests take about 3 minutes; they start real servers and are
   worth their time.
+
+## Maintenance (2026-12-23): a triage page for the people who decide
+
+From "What I'd do next": a small triage UI over the API. Approvals and findings are the
+human half of 6.4.3 and 11.6.1, but the only ways to make them were the CLI and raw API
+calls, and the people who approve scripts (a payments lead, a security reviewer) are often
+not the ones with a terminal on the host.
+
+**What changed**
+
+- `/triage` (`triage_ui/`): three static files served by the API, no build step, no new
+  runtime dependency, on by default and off with `SENTINEL_TRIAGE_UI_ENABLED=false`. It
+  signs in with an API key or a person's token and calls `/v1` like any client, so it has
+  no access of its own and the audit trail names whoever's key or token it holds.
+- Tabs: *Approvals* (pending scripts, their hashes, why they are pending, the heuristics'
+  verdicts on the current body, their unresolved findings; approve with a justification and
+  scope, reject with a reason), *Findings* (worst first, filtered by status and severity;
+  severity reasons, verdicts, new hosts and URLs, the token diff; acknowledge, resolve with
+  a required note, reopen, explain), *Inventory* and *Evidence* (the checks, digest,
+  signature and audit-trail state, and downloads; the JSON is saved exactly as served so
+  it still verifies). The address names the site, tab and finding, so a finding can be
+  linked.
+- What it shows is hostile, so the page builds no HTML from data and makes no links from
+  locators. The CSP allows scripts, styles and requests from the page's origin only, no
+  inline code or framing, and trusted types with no policy. Each view load carries a
+  generation number, so a slow answer never draws over a newer one.
+- The key stays in memory unless *Keep for this tab* is ticked (then `sessionStorage`).
+- README section with a real screenshot, API and configuration rows, threat model rows.
+  The CI e2e job checks that the image serves the page with its policy.
+
+**Checks**
+
+- `tests/test_triage_page.py` (19 tests): headers, ETags and the page's lack of inline code;
+  no HTML sinks or absolute API paths in the script; turning it off; serving it grants
+  nothing. In real Chromium against a live API on SQLite with keys on: a wrong key, an
+  admin rejecting and approving (checked in the API and the audit trail), a reader refused
+  by the API with the reason shown, a finding worked from open to resolved and reopened by
+  link after a reload, the evidence downloads verifying, and a held response arriving late
+  and being dropped. A skimmer in the fixture carries `</pre><img src=x onerror=…>`; the
+  test checks it is shown as text and no image or handler appears.
+- One real bug before pushing: the screenshot showed the Approvals tab under the Findings
+  tab. `display: grid` on the tab overrode `[hidden]`. Fixed in the stylesheet; the test
+  now checks only one tab is visible, and fails without the fix.
+- Real run: the README's demo (fixture shop, compromised analytics tag) on SQLite, an
+  admin key, `sentinel serve`, and the page in headless Chromium at desktop and phone
+  widths. The README screenshot is from that run.
+
+**Known limitations**
+
+- No sign-in flow: a key or a token is pasted. An OpenID Connect code flow with PKCE is now
+  the "What I'd do next" item.
+- The page doesn't know the caller's role, so it offers every action and shows the API's
+  `403` when one isn't allowed.

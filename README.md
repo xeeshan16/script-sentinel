@@ -129,6 +129,7 @@ alerted anyone (`warn`).
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429` (per process, or across replicas). The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes, the throttle and shared limits: maintenance) |
 | Sign-in for people | With `SENTINEL_OIDC_ISSUER` set, the API also accepts JWTs from that OpenID Connect issuer, so the audit trail names the person (`oidc:alice@example.com`) and access ends when the provider says so. Groups map to roles, on every site or one (`operator@shop=shop-team`). Asymmetric signatures only, issuer, audience and expiry checked, keys found by discovery, cached and refetched on rotation at most once per 30 seconds. `sentinel oidc check` shows what a token would give. API keys keep working, also while the provider is down | ✅ maintenance |
+| Triage page | `/triage`: a browser page over the same API for the people who make the decisions. Pending scripts with what the heuristics say about each body and their open findings, approve (pinned or any version) or reject with a justification; findings worst first with the severity reasons, verdicts, new hosts and the token diff, acknowledged, resolved with a note, reopened or explained; the inventory; the evidence report with its checks, downloaded exactly as served. It signs in with an API key or a person's token and has no access of its own. Script bodies are hostile, so the page builds no HTML from data and turns no locator into a link, under a strict CSP with trusted types | ✅ maintenance |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, cloaking checks by outcome, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks, shared-limit fallbacks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
@@ -1927,6 +1928,49 @@ answers with anything but the expected JSON, the built-in explanation is printed
 note saying why, and nothing is stored. The tests use a stand-in endpoint; no model was
 run for this README.
 
+### Triage in a browser
+
+The people who approve scripts and work findings are often not the ones who use a
+terminal. `/triage` is a page on the API for them: three static files, no build step and
+nothing the API doesn't do. It signs in with an API key or (with `SENTINEL_OIDC_ISSUER`) a
+person's token, and each request it makes is authorized like any other client's, so a
+`reader` sees everything and gets the API's `403` when it tries to approve. The audit trail
+records the key's or the person's name, as it would from the CLI.
+
+![The triage page: a critical finding with its severity reasons, skimmer verdicts and the
+token diff](docs/images/triage-findings.png)
+
+A real run of the demo from [See it work](#see-it-work) (SQLite, the fixture shop, the
+compromised analytics tag, an `admin` key from `sentinel keys create`), opened in
+Chromium. The page has four tabs:
+
+- **Approvals:** the scripts waiting for a decision. Each shows its hashes, why it is
+  pending (`the body changed since prefix policy … pinned it`), what the skimmer
+  heuristics make of its current body, and its unresolved findings. Approving needs a
+  justification and a scope; rejecting needs a reason.
+- **Findings:** open and acknowledged findings, worst first, filterable by status and
+  severity. A finding shows why it got its severity, the verdicts, new hosts and URLs, and
+  the token diff; it can be acknowledged, resolved (a note is required), reopened or
+  explained. The address names the selected finding (`/triage#/demo/findings/ID`), so it
+  can be linked from a ticket.
+- **Inventory:** every script with its status, justification or reason, who decided and
+  its SRI value.
+- **Evidence:** the report for the last N days with its checks, digest, signature and
+  audit-trail state. *Download JSON* saves the bytes the API served, so the file passes
+  `sentinel evidence verify`.
+
+What it does about the data it shows: a changed script is an attacker's code, and a
+locator is a URL they chose. The page builds every element from text nodes, never from
+HTML, and shows locators as text rather than links. Its content security policy allows
+scripts, styles and requests from its own origin only and turns on trusted types, so an
+HTML string can't reach the DOM even by mistake; a browser test puts
+`</pre><img src=x onerror=…>` into a skimmer and checks it shows up as characters.
+
+Limits: the key is kept in memory, or in the tab's `sessionStorage` if *Keep for this tab*
+is ticked, and anything that runs on the API's origin could read it there; serve the API
+on its own origin. There is no login page: paste a key, or a token from your provider's
+CLI. `SENTINEL_TRIAGE_UI_ENABLED=false` turns the page off; nothing else changes.
+
 ### The API
 
 The API wants a key on every `/v1` request but the CSP collector. Keys are issued from the
@@ -2181,6 +2225,7 @@ each tick, and `sentinel limits prune` does it by hand.
 | `GET` | `/healthz` | Liveness |
 | `GET` | `/readyz` | Readiness (database ping); `503` when the database is unreachable |
 | `GET` | `/metrics` | Prometheus metrics (unless `SENTINEL_METRICS_ENABLED=false`) |
+| `GET` | `/triage` | The triage page and its two assets (unless `SENTINEL_TRIAGE_UI_ENABLED=false`); it calls `/v1` with the key it is given |
 | `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`, `respect_robots`, `render_pages`) |
 | `GET` | `/v1/sites` | List sites with page counts |
 | `GET` | `/v1/sites/{name}` | One site |
@@ -2262,6 +2307,7 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_LIMIT_STORE` | `memory` | Where the CSP rate limit and the failed-key throttle count: `memory` (each API process its own) or `database` (one count shared by every replica, meant for PostgreSQL; each replica falls back to its own count while the database is unreachable) |
 | `SENTINEL_LIMIT_SYNC_SECONDS` | `1` | With the database store: how long a replica reuses its last read of an address before reading it again (`0`: every request). Failures on other replicas show up within this long |
 | `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
+| `SENTINEL_TRIAGE_UI_ENABLED` | `true` | Serve the triage page at `/triage`. It has no access of its own: it signs in with a key or token and uses `/v1` |
 | `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
 | `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
 | `SENTINEL_OTEL_SERVICE_NAME` | `script-sentinel` | `service.name` on traces; the worker appends `-worker` |
@@ -2443,6 +2489,7 @@ src/script_sentinel/
   auth.py           API keys: issuing, revoking, checking, roles, site scopes
   oidc.py           people's tokens: checks, the issuer's keys, the role map, the actor
   api/auth.py       the per-route role and site-scope checks, the throttle, the actor rule
+  triage_ui/        the triage page: HTML, script and styles, served with a strict CSP
   metrics.py        Prometheus metrics (bounded labels) and the ingest gauges
   telemetry.py      OpenTelemetry setup and the tracer the code uses
   netguard.py       the address guard: non-public address rules, a resolving network
@@ -2508,8 +2555,9 @@ knowing before you rely on it:
   location (a probe that only renders and reports bodies), at varied times.
 - **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
   instead of keeping the keyring in the environment.
-- **A small triage UI** over the API: the inventory, pending approvals, findings with their
-  diffs, and the evidence report.
+- **Sign-in on the triage page:** an OpenID Connect authorization-code flow (with PKCE),
+  so people don't paste tokens, and the page could show who they are and hide what their
+  role can't do.
 
 ## License
 

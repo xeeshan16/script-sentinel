@@ -76,6 +76,9 @@ test "$(code "$api/v1/sites")" = 401
 test "$(code -H "authorization: Bearer $reader" -X POST "$api/v1/sites" \
   -H 'content-type: application/json' -d '{"name": "x", "allowed_origins": ["http://shop:8000"]}')" = 403
 as "$reader" "$api/v1/sites" | jq -e '.sites == []'
+# The image ships the triage page; serving it grants nothing (the /v1 check above holds).
+curl -sf -o /dev/null -D - "$api/triage" | tr -d '\r' | grep -qi "^content-security-policy: default-src 'none'"
+test "$(code "$api/triage/app.js")" = 200
 
 echo "--- 2. register, baseline, approve"
 as "$admin" -f -X POST "$api/v1/sites" \

@@ -93,6 +93,7 @@ page HTML, script bodies, webhook responses and model output.
 | Huge pages or scripts, slow servers, redirect loops | Size caps (checked while streaming), connect/read timeouts and an overall deadline, a redirect cap; oversized pages are reported, never half-parsed | — |
 | Pathological JavaScript for the tokenizer or diff | The tokenizer handles unterminated input; the diff has a work budget and falls back to coarse output; hashing runs off the event loop | A very large body still costs CPU up to `SENTINEL_MAX_SCRIPT_BYTES` |
 | Stored script bodies served back as active content | Version bodies are served as `text/plain` with `nosniff` and a sandboxing CSP | — |
+| A script body or locator that attacks whoever reviews it (XSS in the triage page) | The triage page builds the DOM from text nodes only, never HTML strings, and shows locators as text, not links. Its CSP allows script, style and requests from its own origin only, forbids inline code and framing, and requires trusted types with no policy, so no HTML sink accepts a string. A browser test puts markup with an event handler into a skimmer and checks nothing is built from it, and a source check keeps HTML sinks out of the script | A browser bug in CSP or trusted types. The key the page holds is as exposed as anything on the API's origin: serve the API on its own origin, and only tick *Keep for this tab* on a machine you trust |
 | Prompt injection against the LLM explainer | Only the finding's stored evidence is sent, marked as untrusted data; the answer must be one capped JSON object with control and bidi characters stripped; severities and verdicts never depend on it, and failures fall back to the built-in explainer | A skimmer can still change the advice text a person reads next to the rules' facts |
 | The renderer as an attack surface | Chromium runs headless with images, media and fonts not downloaded, navigations off the allowlist stopped, and the recorder in an isolated world page scripts can't see | Chromium itself is exposed to hostile pages; keep it updated, and run the renderer in its own container if you use it |
 
@@ -147,7 +148,9 @@ Evidence exports never include webhook URLs or secrets.
 - Change the database password, keep PostgreSQL off the public network, and back up the
   database and the evidence exports to different places.
 - Put the API behind TLS. Only the CSP collector needs to be reachable from the internet;
-  `/metrics` and the rest of `/v1` don't.
+  `/metrics`, `/triage` and the rest of `/v1` don't. If people use the triage page, give
+  the API an origin of its own (not a path under another app), since the page's key lives
+  on that origin.
 - Store evidence exports (or at least their digests and audit heads) somewhere the database
   administrators can't write, and sign them (`sentinel evidence keygen`,
   `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`) with a key those administrators can't read. Hand
