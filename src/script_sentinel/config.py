@@ -134,6 +134,11 @@ class Settings(BaseSettings):
     metrics_enabled: bool = Field(
         default=True, description="Serve Prometheus metrics at /metrics on the API."
     )
+    triage_ui_enabled: bool = Field(
+        default=True,
+        description="Serve the triage page at /triage. It has no data or access of its own: "
+        "it signs in with an API key or token and uses the API like any client.",
+    )
     worker_metrics_port: int | None = Field(
         default=None,
         ge=1,

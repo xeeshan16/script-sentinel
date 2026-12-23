@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>script-sentinel triage</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="triage/app.css">
+  <script src="triage/app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>script-sentinel <span class="muted">triage</span></h1>
+    <form id="signin" class="signin" autocomplete="off">
+      <label>API key or token
+        <input id="token" type="password" spellcheck="false" placeholder="sst_…">
+      </label>
+      <label>Name for the audit trail
+        <input id="actor" type="text" spellcheck="false" placeholder="only without authentication">
+      </label>
+      <label class="check"><input id="remember" type="checkbox"> Keep for this tab</label>
+      <button id="connect" type="submit">Connect</button>
+      <button id="signout" type="button" hidden>Sign out</button>
+    </form>
+  </header>
+
+  <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+
+  <main id="main" hidden>
+    <nav class="sitebar">
+      <label>Site <select id="site"></select></label>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="approvals">Approvals <span class="count" id="count-approvals"></span></button>
+        <button type="button" role="tab" data-tab="findings">Findings <span class="count" id="count-findings"></span></button>
+        <button type="button" role="tab" data-tab="inventory">Inventory</button>
+        <button type="button" role="tab" data-tab="evidence">Evidence</button>
+      </div>
+      <button id="refresh" type="button" class="quiet">Refresh</button>
+    </nav>
+
+    <section id="tab-approvals" class="tab split" hidden>
+      <div class="list" id="approvals-list" aria-label="Scripts waiting for a decision"></div>
+      <div class="detail" id="approvals-detail"></div>
+    </section>
+
+    <section id="tab-findings" class="tab split" hidden>
+      <div class="list">
+        <div class="filters">
+          <label>Status
+            <select id="finding-status">
+              <option value="active">Open and acknowledged</option>
+              <option value="open">Open</option>
+              <option value="acknowledged">Acknowledged</option>
+              <option value="resolved">Resolved</option>
+              <option value="">All</option>
+            </select>
+          </label>
+          <label>At least
+            <select id="finding-severity">
+              <option value="">Any severity</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="critical">Critical</option>
+            </select>
+          </label>
+        </div>
+        <div id="findings-list" aria-label="Findings"></div>
+      </div>
+      <div class="detail" id="findings-detail"></div>
+    </section>
+
+    <section id="tab-inventory" class="tab" hidden>
+      <div id="inventory"></div>
+    </section>
+
+    <section id="tab-evidence" class="tab" hidden>
+      <div class="filters">
+        <label class="inline">Last <input id="evidence-days" type="number" min="1" max="400" value="90"> days</label>
+        <button id="evidence-load" type="button">Build report</button>
+        <button id="evidence-json" type="button" class="quiet" disabled>Download JSON</button>
+        <button id="evidence-md" type="button" class="quiet" disabled>Download Markdown</button>
+      </div>
+      <div id="evidence"></div>
+    </section>
+  </main>
+</body>
+</html>

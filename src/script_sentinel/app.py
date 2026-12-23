@@ -32,6 +32,7 @@ from script_sentinel.oidc import TokenVerifier
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
+from script_sentinel.triage_ui import triage_ui_router
 
 _STATUS: dict[type[SiteError], int] = {
     NotFoundError: status.HTTP_404_NOT_FOUND,
@@ -212,4 +213,6 @@ def create_app(
     app.include_router(csp_api.router)
     app.include_router(alerts_api.router)
     app.include_router(evidence_api.router)
+    if settings.triage_ui_enabled:
+        app.include_router(triage_ui_router())
     return app
