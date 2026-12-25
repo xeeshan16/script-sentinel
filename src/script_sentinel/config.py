@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from script_sentinel.fetch import FetchLimits
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.oidc import OidcConfig
+    from script_sentinel.oidc_login import LoginConfig
     from script_sentinel.render import Renderer
     from script_sentinel.schedule import RetryPolicy
     from script_sentinel.sealing import Keyring
@@ -109,6 +110,38 @@ class Settings(BaseSettings):
         max_length=512,
         description="Where the issuer's signing keys are, for one without a discovery "
         "document (default: the jwks_uri it names).",
+    )
+    triage_oidc_client_id: str | None = Field(
+        default=None,
+        max_length=256,
+        description="The client id registered at the identity provider for the triage "
+        "page. Set, the page offers 'Sign in with your identity provider' (authorization "
+        "code flow with PKCE) next to pasting a key. Needs SENTINEL_OIDC_ISSUER.",
+    )
+    triage_oidc_client_secret: SecretStr | None = Field(
+        default=None,
+        description="The client's secret, for a provider that registers the page as a "
+        "confidential client; it stays on the server, which does the code exchange. Leave "
+        "unset for a public client (PKCE alone).",
+    )
+    triage_oidc_scopes: str = Field(
+        default="openid email profile",
+        max_length=1024,
+        description="Scopes the page asks for, space-separated. Must include openid; add "
+        "whatever makes the provider put the role claim in the token (e.g. groups).",
+    )
+    triage_oidc_token: Literal["id_token", "access_token"] = Field(
+        default="id_token",
+        description="Which token from the sign-in the page uses as its bearer. id_token: "
+        "its audience is the client id, so that must be in SENTINEL_OIDC_AUDIENCE. "
+        "access_token: for providers that issue JWT access tokens for this API.",
+    )
+    triage_oidc_redirect_url: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="The triage page's address as registered at the provider (e.g. "
+        "https://sentinel.example.com/triage). Default: /triage on the address the request "
+        "came to, which is right unless a proxy changes the host or adds a path prefix.",
     )
     auth_failure_max_clients: int = Field(
         default=10_000,
@@ -568,6 +601,31 @@ class Settings(BaseSettings):
             actor_claim=self.oidc_actor_claim,
             jwks_url=self.oidc_jwks_url or None,
         )
+
+    def triage_login_config(self, oidc: OidcConfig | None) -> LoginConfig | None:
+        """How the triage page signs people in, or None for pasted keys and tokens only.
+        Raises OidcConfigError when the settings can't work together."""
+        from script_sentinel.oidc import OidcConfigError
+        from script_sentinel.oidc_login import LoginConfig
+
+        if not self.triage_oidc_client_id:
+            return None
+        if oidc is None:
+            raise OidcConfigError("SENTINEL_TRIAGE_OIDC_CLIENT_ID needs SENTINEL_OIDC_ISSUER")
+        if not self.triage_ui_enabled:
+            raise OidcConfigError(
+                "SENTINEL_TRIAGE_OIDC_CLIENT_ID has no effect with SENTINEL_TRIAGE_UI_ENABLED=false"
+            )
+        secret = self.triage_oidc_client_secret
+        config = LoginConfig(
+            client_id=self.triage_oidc_client_id,
+            scope=" ".join(self.triage_oidc_scopes.split()),
+            token=self.triage_oidc_token,
+            client_secret=secret.get_secret_value() if secret else None,
+            redirect_url=self.triage_oidc_redirect_url or None,
+        )
+        config.check(oidc)
+        return config
 
     def fetch_limits(self) -> FetchLimits:
         from script_sentinel.fetch import FetchLimits

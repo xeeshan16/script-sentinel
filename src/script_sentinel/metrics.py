@@ -52,6 +52,15 @@ AUTH_FAILURES = Counter(
     "provider's keys can't be fetched).",
     ["reason"],
 )
+TRIAGE_SIGN_INS = Counter(
+    "sentinel_triage_sign_ins",
+    "Sign-ins on the triage page through the identity provider, by outcome: ok, refused "
+    "(the provider refused the code), rejected (its token wouldn't be accepted), nonce (the "
+    "token wasn't for the sign-in the tab started), no_role (the person's groups give no "
+    "role), malformed (a bad request), throttled, or unavailable (the provider can't be "
+    "reached).",
+    ["outcome"],
+)
 LIMIT_STORE_ERRORS = Counter(
     "sentinel_limit_store_errors",
     "Rate limit checks that couldn't reach the shared store (SENTINEL_LIMIT_STORE=database) "

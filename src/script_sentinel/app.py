@@ -30,6 +30,7 @@ from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSin
 from script_sentinel.limitstore import SharedBuckets, SharedFailureThrottle, SharedRateLimiter
 from script_sentinel.metrics import INGEST, exposition
 from script_sentinel.oidc import TokenVerifier
+from script_sentinel.oidc_login import LoginClient
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
@@ -116,6 +117,12 @@ def create_app(
     # while the identity provider is down.
     oidc_config = settings.oidc_config()
     oidc = TokenVerifier(oidc_config, oidc_transport) if oidc_config is not None else None
+    login_config = settings.triage_login_config(oidc_config)
+    triage_login = (
+        LoginClient(login_config, oidc, oidc_transport)
+        if login_config is not None and oidc is not None
+        else None
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -140,6 +147,8 @@ def create_app(
             if renderer is not None:
                 await renderer.aclose()
             await explainer.aclose()
+            if triage_login is not None:
+                await triage_login.aclose()
             if oidc is not None:
                 await oidc.aclose()
             await engine.dispose()
@@ -165,6 +174,7 @@ def create_app(
     app.state.evidence_signer = evidence_signer
     app.state.webhook_keyring = webhook_keyring
     app.state.oidc = oidc
+    app.state.triage_login = triage_login
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
     app.state.auth_throttle = (
         FailureThrottle(

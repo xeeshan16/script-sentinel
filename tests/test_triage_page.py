@@ -13,9 +13,11 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -30,6 +32,7 @@ from script_sentinel.db.models import ApiKeyRole
 from script_sentinel.triage_ui import SECURITY_HEADERS
 from tests.conftest import FixtureSite
 from tests.test_api_auth import _issue
+from tests.test_examples import _load
 from tests.test_render import browser as needs_browser
 from tests.test_render import browser_path
 
@@ -140,13 +143,21 @@ class Sentinel:
 
 @pytest.fixture
 def sentinel(sqlite_url: str, fixture_site: FixtureSite, cdn: FixtureSite) -> Iterator[Sentinel]:
+    settings = Settings(database_url=sqlite_url, auth_mode="api_key")
+    with _serve(settings, fixture_site, cdn) as running:
+        yield running
+
+
+@contextmanager
+def _serve(settings: Settings, fixture_site: FixtureSite, cdn: FixtureSite) -> Iterator[Sentinel]:
     # Playwright keeps an event loop running on this thread, and _issue starts its own.
+    url = settings.database_url
     with ThreadPoolExecutor(max_workers=1) as pool:
         keys = {
-            role.value: pool.submit(_issue, sqlite_url, f"{role.value}-key", role).result()
+            role.value: pool.submit(_issue, url, f"{role.value}-key", role).result()
             for role in ApiKeyRole
         }
-    app = create_app(Settings(database_url=sqlite_url, auth_mode="api_key"))
+    app = create_app(settings)
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -185,7 +196,7 @@ def browser() -> Iterator[Browser]:
 
 
 @pytest.fixture
-def page(browser: Browser, sentinel: Sentinel) -> Iterator[Page]:
+def page(browser: Browser) -> Iterator[Page]:
     context = browser.new_context(accept_downloads=True)
     context.set_default_timeout(10_000)
     tab = context.new_page()
@@ -424,3 +435,121 @@ def test_a_slow_answer_never_draws_over_a_newer_one(page: Page, sentinel: Sentin
     held[0].fulfill(status=200, json={"site": "shop", "findings": []})
     page.wait_for_timeout(200)
     expect(page.locator("#findings-list .row")).to_have_count(1)
+
+
+# --- Signing in through the identity provider ----------------------------------------------
+
+example_issuer = _load("oidc_issuer")
+
+
+@pytest.fixture
+def with_idp(
+    sqlite_url: str, fixture_site: FixtureSite, cdn: FixtureSite
+) -> Iterator[tuple[Sentinel, Any]]:
+    with example_issuer.start() as issuer:
+        settings = Settings(
+            database_url=sqlite_url,
+            auth_mode="api_key",
+            oidc_issuer=issuer.url,
+            oidc_audience="script-sentinel,triage",
+            oidc_role_map="admin=sec-admins; operator@shop=shop-team",
+            triage_oidc_client_id="triage",
+        )
+        with _serve(settings, fixture_site, cdn) as running:
+            yield running, issuer
+
+
+def _at_the_provider(page: Page, email: str, groups: str, *, cancel: bool = False) -> None:
+    expect(page.get_by_role("heading", name="Sign in to the toy issuer")).to_be_visible()
+    page.get_by_label("Email").fill(email)
+    page.get_by_label("Groups").fill(groups)
+    page.get_by_role("button", name="Cancel" if cancel else "Sign in").click()
+
+
+@needs_browser
+def test_a_person_signs_in_through_the_provider(page: Page, with_idp: tuple[Sentinel, Any]) -> None:
+    sentinel, issuer = with_idp
+    page.clock.install()
+    page.goto(f"{sentinel.url}/triage#/shop/findings")
+    expect(page.locator("#notice")).to_contain_text("or sign in with 127.0.0.1")
+    page.get_by_role("button", name="Sign in with 127.0.0.1").click()
+    assert page.url.startswith(f"{issuer.url}/authorize?")
+    asked = parse_qs(urlsplit(page.url).query)
+    assert (asked["code_challenge_method"], asked["client_id"]) == (["S256"], ["triage"])
+    assert asked["redirect_uri"] == [f"{sentinel.url}/triage"]
+    _at_the_provider(page, "alice@example.com", "sec-admins")
+
+    who = page.locator("#who")
+    expect(who).to_contain_text("oidc:alice@example.com (signed in) · admin on every site · until")
+    # The code is gone from the address, and the tab the link named is open.
+    assert page.url == f"{sentinel.url}/triage#/shop/findings"
+    expect(page.locator("#tab-findings")).to_be_visible()
+    expect(page.get_by_role("button", name="Sign in with 127.0.0.1")).to_be_hidden()
+
+    page.get_by_role("tab", name="Approvals").click()
+    detail = page.locator("#approvals-detail")
+    page.locator("#approvals-list .row").filter(has_text="#inline-1").click()
+    detail.get_by_label("Justification").fill("Our own checkout code.")
+    detail.get_by_role("button", name="Approve").click()
+    expect(page.locator("#notice")).to_contain_text("as oidc:alice@example.com.")
+    newest = sentinel.call("GET", "/v1/sites/shop/audit").json()["events"][0]
+    assert (newest["action"], newest["actor"]) == ("script.approved", "oidc:alice@example.com")
+
+    # When the token expires the page signs out instead of failing on the next click.
+    page.clock.fast_forward("01:00:30")
+    expect(page.locator("#notice")).to_have_text("Your sign-in expired. Sign in again.")
+    expect(page.locator("#main")).to_be_hidden()
+    expect(page.get_by_role("button", name="Sign in with 127.0.0.1")).to_be_visible()
+
+
+@needs_browser
+def test_a_persons_roles_shape_the_page_after_signing_in(
+    page: Page, with_idp: tuple[Sentinel, Any]
+) -> None:
+    sentinel, _ = with_idp
+    page.goto(f"{sentinel.url}/triage")
+    page.get_by_role("button", name="Sign in with 127.0.0.1").click()
+    _at_the_provider(page, "bob@example.com", "shop-team")
+    expect(page.locator("#who")).to_contain_text(
+        "oidc:bob@example.com (signed in) · operator on shop"
+    )
+    expect(page.locator("#approvals-detail .not-allowed")).to_contain_text(
+        "You have the operator role on shop."
+    )
+    page.get_by_role("tab", name="Findings").click()
+    expect(
+        page.locator("#findings-detail").get_by_role("button", name="Acknowledge")
+    ).to_be_visible()
+
+
+@needs_browser
+def test_a_cancelled_or_unasked_for_return_signs_nobody_in(
+    page: Page, with_idp: tuple[Sentinel, Any]
+) -> None:
+    sentinel, _ = with_idp
+    page.goto(f"{sentinel.url}/triage")
+    page.get_by_role("button", name="Sign in with 127.0.0.1").click()
+    _at_the_provider(page, "alice@example.com", "sec-admins", cancel=True)
+    expect(page.locator("#notice")).to_have_text(
+        "Couldn't sign in: the identity provider answered access_denied "
+        "(The person cancelled the sign-in.)."
+    )
+    expect(page.locator("#main")).to_be_hidden()
+    assert page.url == f"{sentinel.url}/triage"
+
+    # A code this tab didn't ask for (a link someone sent) is not exchanged.
+    exchanged: list[str] = []
+    page.on(
+        "request", lambda r: exchanged.append(r.url) if r.url.endswith("/triage/token") else None
+    )
+    page.goto(f"{sentinel.url}/triage?code=planted&state=theirs")
+    expect(page.locator("#notice")).to_contain_text("not for a sign-in this tab started")
+    assert exchanged == []
+    assert page.url == f"{sentinel.url}/triage"
+
+    # Groups that give no role here are told so at sign-in.
+    page.get_by_role("button", name="Sign in with 127.0.0.1").click()
+    _at_the_provider(page, "carol@example.com", "chess")
+    expect(page.locator("#notice")).to_have_text(
+        "Couldn't sign in: signed in as 'oidc:carol@example.com', but your groups give no role here"
+    )

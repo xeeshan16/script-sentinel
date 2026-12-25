@@ -3,6 +3,12 @@
 // GET /v1/whoami says which roles the caller holds where, so the page offers only what
 // the API would allow; the API still checks every change.
 //
+// Signing in through the identity provider (when GET triage/config offers it) is the
+// authorization code flow with PKCE: the verifier, state and nonce wait in this tab's
+// sessionStorage while the browser is at the provider, the code comes back in the query
+// string and is taken out of the address at once, and POST triage/token exchanges it on
+// this origin for a token the page then uses like a pasted one.
+//
 // Rules this file keeps:
 // * Data is hostile (a diff is a skimmer's code, a locator a URL an attacker picked), so
 //   the DOM is built from elements and text nodes only, never from HTML strings, and no
@@ -13,6 +19,7 @@
 
 (() => {
   const STORAGE_KEY = "script-sentinel.triage.token";
+  const LOGIN_KEY = "script-sentinel.triage.login";
   const SEVERITIES = ["info", "low", "medium", "high", "critical"];
   const TABS = ["approvals", "findings", "inventory", "evidence"];
   const RANK = { reader: 0, operator: 1, admin: 2 };
@@ -22,6 +29,8 @@
     actor: "",
     sites: [],
     whoami: null, // GET v1/whoami, or null if the API doesn't answer it (then offer all)
+    signIn: null, // GET triage/config's sign_in: where to send people to sign in, or null
+    expiry: null, // the timer that signs out when the key or token expires
     site: null,
     tab: "approvals",
     script: null, // the selected pending script's id
@@ -232,6 +241,115 @@
     fill(where, h("p", { class: "muted" }, "Loading…"));
   }
 
+  // --- Signing in through the identity provider ------------------------------------------
+
+  function b64url(bytes) {
+    let text = "";
+    for (const byte of bytes) text += String.fromCharCode(byte);
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function randomString(bytes) {
+    return b64url(window.crypto.getRandomValues(new Uint8Array(bytes)));
+  }
+
+  async function loadSignIn() {
+    try {
+      const config = await api("GET", "triage/config");
+      state.signIn = config.sign_in || null;
+    } catch {
+      state.signIn = null;
+    }
+    const idp = $("idp");
+    if (state.signIn) idp.textContent = `Sign in with ${state.signIn.provider}`;
+    idp.hidden = !state.signIn || $("signin").classList.contains("signed-in");
+  }
+
+  /** Send the browser to the provider, keeping what the way back needs in this tab. */
+  async function startSignIn() {
+    const c = state.signIn;
+    if (!c) return;
+    const verifier = randomString(32);
+    const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const pending = {
+      state: randomString(16),
+      verifier,
+      nonce: c.nonce ? randomString(16) : null,
+      redirect_uri: c.redirect_uri,
+      hash: window.location.hash,
+      remember: $("remember").checked,
+    };
+    try {
+      window.sessionStorage.setItem(LOGIN_KEY, JSON.stringify(pending));
+    } catch {
+      notify(
+        "This browser won't keep the sign-in across the provider's page (storage is off); paste a token instead.",
+        "error",
+      );
+      return;
+    }
+    const url = new URL(c.authorization_endpoint);
+    const query = {
+      response_type: "code",
+      client_id: c.client_id,
+      redirect_uri: c.redirect_uri,
+      scope: c.scope,
+      state: pending.state,
+      code_challenge: b64url(new Uint8Array(digest)),
+      code_challenge_method: "S256",
+    };
+    if (pending.nonce) query.nonce = pending.nonce;
+    for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
+    window.location.assign(url.href);
+  }
+
+  /** Back from the provider: check the state, exchange the code, connect. */
+  async function finishSignIn(params) {
+    let pending = null;
+    try {
+      pending = JSON.parse(window.sessionStorage.getItem(LOGIN_KEY) || "null");
+      window.sessionStorage.removeItem(LOGIN_KEY);
+    } catch {
+      pending = null;
+    }
+    // The code is single-use, but it has no business in the address bar or the history.
+    window.history.replaceState(null, "", window.location.pathname + ((pending && pending.hash) || ""));
+    if (!pending || params.get("state") !== pending.state) {
+      notify(
+        "Couldn't sign in: that answer is not for a sign-in this tab started. Start again.",
+        "error",
+      );
+      return;
+    }
+    if (params.get("error")) {
+      const said = params.get("error_description");
+      notify(
+        `Couldn't sign in: the identity provider answered ${params.get("error")}` +
+          (said ? ` (${said})` : "") +
+          ".",
+        "error",
+      );
+      return;
+    }
+    notify("Signing in…");
+    let answer;
+    try {
+      answer = await api("POST", "triage/token", {
+        body: {
+          code: params.get("code") || "",
+          code_verifier: pending.verifier,
+          redirect_uri: pending.redirect_uri,
+          ...(pending.nonce ? { nonce: pending.nonce } : {}),
+        },
+      });
+    } catch (error) {
+      notify(`Couldn't sign in: ${error instanceof ApiError ? error.message : error}`, "error");
+      return;
+    }
+    $("remember").checked = Boolean(pending.remember);
+    connect(answer.token);
+  }
+
   // --- Signing in, sites and tabs -----------------------------------------------------------
 
   function showSignedOut() {
@@ -240,7 +358,22 @@
     $("signout").hidden = true;
     $("who").hidden = true;
     $("connect").hidden = false;
+    $("idp").hidden = !state.signIn;
     $("token").disabled = false;
+  }
+
+  /** Sign out when the key or token stops working, rather than on the next click. */
+  function watchExpiry() {
+    window.clearTimeout(state.expiry);
+    state.expiry = null;
+    const at = state.whoami && state.whoami.expires_at && Date.parse(state.whoami.expires_at);
+    if (!at) return;
+    const left = Math.max(0, at - Date.now());
+    if (left > 2 ** 31 - 1) return; // over 24 days: setTimeout can't wait that long
+    state.expiry = window.setTimeout(() => {
+      signOut();
+      notify("Your sign-in expired. Sign in again.", "info");
+    }, left);
   }
 
   async function connect(token) {
@@ -269,6 +402,8 @@
     store($("remember").checked ? token : "");
     state.sites = listed.sites;
     showWho();
+    watchExpiry();
+    $("idp").hidden = true;
     $("token").value = "";
     $("token").disabled = true;
     $("signin").classList.add("signed-in");
@@ -296,6 +431,7 @@
   function signOut() {
     state.token = "";
     state.whoami = null;
+    window.clearTimeout(state.expiry);
     state.site = null;
     state.evidence = null;
     store("");
@@ -1047,15 +1183,27 @@
       if (e) download(`evidence-${e.site}-${e.stamp}.json`, "application/json", e.json);
     });
     $("evidence-md").addEventListener("click", downloadMarkdown);
+    $("idp").addEventListener("click", startSignIn);
+    start();
+  });
+
+  async function start() {
+    await loadSignIn();
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("code") || params.has("error")) return finishSignIn(params);
     const stored = readStored();
     if (stored) {
       $("remember").checked = true;
-      connect(stored);
-    } else {
-      // With SENTINEL_AUTH_MODE=off no key is needed: try once without one.
-      api("GET", "v1/sites")
-        .then(() => connect(""))
-        .catch(() => notify("Paste an API key (or your provider's token) to start."));
+      return connect(stored);
     }
-  });
+    // With SENTINEL_AUTH_MODE=off no key is needed: try once without one.
+    try {
+      await api("GET", "v1/sites");
+    } catch {
+      const provider = state.signIn ? `, or sign in with ${state.signIn.provider}` : "";
+      notify(`Paste an API key (or your provider's token) to start${provider}.`);
+      return;
+    }
+    connect("");
+  }
 })();

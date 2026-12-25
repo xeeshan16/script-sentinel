@@ -207,6 +207,51 @@ def _check_url(url: str, what: str) -> str:
     return url
 
 
+async def read_capped(response: httpx.Response, url: str) -> bytes:
+    """The body of a streamed response, refusing one over :data:`MAX_DOCUMENT_BYTES`."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > MAX_DOCUMENT_BYTES:
+            raise _ProviderError(f"{url} is over {MAX_DOCUMENT_BYTES} bytes")
+    return bytes(body)
+
+
+async def fetch_json(client: httpx.AsyncClient, url: str) -> Any:
+    """GET a JSON document from the issuer, within :data:`HTTP_TIMEOUT` and the size cap."""
+    try:
+        async with asyncio.timeout(HTTP_TIMEOUT), client.stream("GET", url) as response:
+            if response.status_code != httpx.codes.OK:
+                raise _ProviderError(f"{url} answered {response.status_code}")
+            body = await read_capped(response, url)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise _ProviderError(f"{url}: {type(exc).__name__}") from exc
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        raise _ProviderError(f"{url} is not JSON") from None
+
+
+async def discover(client: httpx.AsyncClient, issuer: str) -> dict[str, Any]:
+    """The issuer's discovery document (OpenID Connect Discovery 1.0)."""
+    document = await fetch_json(client, issuer.rstrip("/") + "/.well-known/openid-configuration")
+    found: dict[str, Any] = document if isinstance(document, dict) else {}
+    # Discovery 4.3: it must be the issuer that was asked for.
+    if found.get("issuer") != issuer:
+        raise _ProviderError(
+            f"the discovery document is for issuer {found.get('issuer')!r}, not {issuer!r}"
+        )
+    return found
+
+
+def provider_url(document: Mapping[str, Any], name: str) -> str:
+    """The URL ``name`` in a discovery document, if it may be used (see :func:`_check_url`)."""
+    try:
+        return _check_url(str(document.get(name)), f"the issuer's {name}")
+    except OidcConfigError as exc:
+        raise _ProviderError(str(exc)) from None
+
+
 @dataclass(frozen=True, slots=True)
 class _Key:
     kid: str | None
@@ -275,39 +320,13 @@ class KeySet:
         self._problem = ""
 
     async def _get(self, url: str) -> Any:
-        try:
-            async with asyncio.timeout(HTTP_TIMEOUT), self._client.stream("GET", url) as response:
-                if response.status_code != httpx.codes.OK:
-                    raise _ProviderError(f"{url} answered {response.status_code}")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body += chunk
-                    if len(body) > MAX_DOCUMENT_BYTES:
-                        raise _ProviderError(f"{url} is over {MAX_DOCUMENT_BYTES} bytes")
-        except (httpx.HTTPError, TimeoutError) as exc:
-            raise _ProviderError(f"{url}: {type(exc).__name__}") from exc
-        try:
-            return json.loads(bytes(body))
-        except (ValueError, RecursionError):
-            raise _ProviderError(f"{url} is not JSON") from None
+        return await fetch_json(self._client, url)
 
     async def _jwks_url(self) -> str:
         if self._configured_url:
             return self._configured_url
-        document = await self._get(
-            self._issuer.rstrip("/") + "/.well-known/openid-configuration",
-        )
-        found = document if isinstance(document, dict) else {}
-        # OpenID Connect Discovery 4.3: it must be the issuer that was asked for.
-        if found.get("issuer") != self._issuer:
-            raise _ProviderError(
-                f"the discovery document is for issuer {found.get('issuer')!r}, "
-                f"not {self._issuer!r}"
-            )
-        try:
-            return _check_url(str(found.get("jwks_uri")), "the issuer's jwks_uri")
-        except OidcConfigError as exc:
-            raise _ProviderError(str(exc)) from None
+        found = await discover(self._client, self._issuer)
+        return provider_url(found, "jwks_uri")
 
     async def _refresh(self) -> None:
         """Fetch the keys, unless that was tried within the cooldown (also by a request
