@@ -18,6 +18,7 @@ from script_sentinel.api import authorization as authorization_api
 from script_sentinel.api import csp as csp_api
 from script_sentinel.api import evidence as evidence_api
 from script_sentinel.api import findings as findings_api
+from script_sentinel.api import identity as identity_api
 from script_sentinel.api import scans as scans_api
 from script_sentinel.api import sites as sites_api
 from script_sentinel.api.middleware import MetricsMiddleware, telemetry_config
@@ -213,6 +214,7 @@ def create_app(
     app.include_router(csp_api.router)
     app.include_router(alerts_api.router)
     app.include_router(evidence_api.router)
+    app.include_router(identity_api.router)
     if settings.triage_ui_enabled:
         app.include_router(triage_ui_router())
     return app

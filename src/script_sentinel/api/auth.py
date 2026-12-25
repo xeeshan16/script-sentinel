@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, Request, status
@@ -63,6 +64,7 @@ SITE_FILTERED = frozenset(
         ("GET", "/v1/sites"),
         ("GET", "/v1/schedules"),
         ("GET", "/v1/alerts"),
+        ("GET", "/v1/whoami"),
         ("GET", "/v1/scans/{scan_id}"),
         ("GET", "/v1/findings/{finding_id}"),
         ("POST", "/v1/findings/{finding_id}/acknowledge"),
@@ -79,13 +81,19 @@ class Principal:
     """Who is calling. ``name`` is None when authentication is off; ``sites`` is None for
     a caller that reaches every site, otherwise the names of the sites it reaches with
     ``role``. ``readable`` is the same for what a person may read (a key's one role covers
-    all its sites, so there it is ``sites``)."""
+    all its sites, so there it is ``sites``).
+
+    ``grants`` is everything the caller holds, as ``(role, site)`` pairs (site None: every
+    site), whatever the endpoint needed; ``expires_at`` is when the key or token stops
+    working. Both are for ``GET /v1/whoami``, so a client can show what it may do."""
 
     name: str | None
     role: ApiKeyRole
     sites: frozenset[str] | None = None
     readable: frozenset[str] | None = None
     person: bool = False
+    grants: tuple[tuple[ApiKeyRole, str | None], ...] = ((ApiKeyRole.ADMIN, None),)
+    expires_at: datetime | None = None
 
     def reaches(self, site: str) -> bool:
         return self.sites is None or site in self.sites
@@ -193,7 +201,7 @@ def _check_scope(request: Request, who: Principal) -> None:
 async def _key(request: Request, token: str, needed: ApiKeyRole) -> Principal:
     async with request.app.state.sessionmaker() as session, session.begin():
         key = await auth.authenticate(session, token)
-        name, role = key.name, key.role
+        name, role, expires_at = key.name, key.role, key.expires_at
         sites = await auth.key_sites(session, key)
     if not auth.allows(role, needed):
         AUTH_FAILURES.labels("forbidden").inc()
@@ -201,7 +209,10 @@ async def _key(request: Request, token: str, needed: ApiKeyRole) -> Principal:
             status.HTTP_403_FORBIDDEN,
             f"the API key {name!r} has the {role.value} role; this needs {needed.value}",
         )
-    return Principal(name, role, sites, readable=sites)
+    grants: tuple[tuple[ApiKeyRole, str | None], ...] = (
+        ((role, None),) if sites is None else tuple((role, site) for site in sorted(sites))
+    )
+    return Principal(name, role, sites, readable=sites, grants=grants, expires_at=expires_at)
 
 
 def _person(identity: Identity, needed: ApiKeyRole) -> Principal:
@@ -214,7 +225,15 @@ def _person(identity: Identity, needed: ApiKeyRole) -> Principal:
             f"{identity.actor!r} has these roles: {describe_grants(identity.grants)}; "
             f"this needs {needed.value}",
         )
-    return Principal(identity.actor, needed, sites, readable=readable, person=True)
+    return Principal(
+        identity.actor,
+        needed,
+        sites,
+        readable=readable,
+        person=True,
+        grants=tuple((g.role, g.site) for g in identity.grants),
+        expires_at=datetime.fromtimestamp(identity.expires_at, UTC),
+    )
 
 
 async def _authenticate(request: Request, needed: ApiKeyRole) -> Principal:

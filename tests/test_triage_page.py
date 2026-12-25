@@ -275,10 +275,45 @@ def test_an_admin_approves_and_rejects_pending_scripts(page: Page, sentinel: Sen
 
 
 @needs_browser
-def test_a_reader_sees_everything_and_the_api_refuses_its_changes(
+def test_the_page_offers_only_what_the_callers_role_allows(page: Page, sentinel: Sentinel) -> None:
+    sign_in(page, sentinel, "reader")
+    expect(page.locator("#who")).to_have_text("reader-key (API key) · reader on every site")
+    detail = page.locator("#approvals-detail")
+    expect(detail.locator("h2")).to_be_visible()
+    # A reader sees what waits for a decision, but not the controls to make one.
+    expect(detail.locator(".not-allowed")).to_have_text(
+        "Approving or rejecting a script needs the admin role. You have the reader role on shop."
+    )
+    expect(detail.get_by_role("button", name="Approve")).to_have_count(0)
+    expect(detail.get_by_label("Justification")).to_have_count(0)
+    page.get_by_role("tab", name="Findings").click()
+    findings = page.locator("#findings-detail")
+    expect(findings.get_by_role("button", name="Explain")).to_be_visible()
+    expect(findings.get_by_role("button", name="Acknowledge")).to_have_count(0)
+    expect(findings.get_by_role("button", name="Resolve")).to_have_count(0)
+    expect(findings.locator(".not-allowed")).to_contain_text("needs the operator role")
+
+    # An operator works findings but still can't approve.
+    page.get_by_role("button", name="Sign out").click()
+    sign_in(page, sentinel, "operator")
+    expect(page.locator("#who")).to_contain_text("operator on every site")
+    expect(detail.locator(".not-allowed")).to_contain_text("You have the operator role on shop.")
+    page.get_by_role("tab", name="Findings").click()
+    expect(findings.get_by_role("button", name="Acknowledge")).to_be_visible()
+    expect(findings.locator(".not-allowed")).to_have_count(0)
+    assert {s["status"] for s in sentinel.scripts()} == {"pending"}
+
+
+@needs_browser
+def test_without_whoami_the_page_offers_everything_and_shows_the_apis_answer(
     page: Page, sentinel: Sentinel
 ) -> None:
+    # An API from before /v1/whoami: the page can't tell the role, so the API decides.
+    page.route(
+        "**/v1/whoami", lambda route: route.fulfill(status=404, json={"detail": "Not Found"})
+    )
     sign_in(page, sentinel, "reader")
+    expect(page.locator("#who")).to_be_hidden()
     detail = page.locator("#approvals-detail")
     detail.get_by_label("Justification").fill("Looks fine to me.")
     detail.get_by_role("button", name="Approve").click()

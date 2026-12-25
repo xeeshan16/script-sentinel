@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from script_sentinel.config import MAX_SCAN_INTERVAL_HOURS
 from script_sentinel.db.models import (
+    ApiKeyRole,
     ApprovalScope,
     AuthorizationEvent,
     AuthorizationStatus,
@@ -1026,4 +1027,26 @@ class ExplanationOut(BaseModel):
     )
     advisory: Literal[True] = Field(
         default=True, description="Explanations never change a finding's severity."
+    )
+
+
+class GrantOut(BaseModel):
+    role: ApiKeyRole
+    site: str | None = Field(description="The site the role holds on; null for every site.")
+
+
+class WhoAmIOut(BaseModel):
+    """Who the API takes the caller to be, and what they may do where."""
+
+    actor: str | None = Field(
+        description="The name changes are recorded under; null with authentication off, "
+        "when each request names one."
+    )
+    kind: Literal["api_key", "person", "anonymous"]
+    roles: list[GrantOut] = Field(
+        description="Every role held. A role includes the ones below it (admin > operator > "
+        "reader); on a site, the highest role that names it or every site applies."
+    )
+    expires_at: datetime | None = Field(
+        description="When the key or token stops working (null: no expiry)."
     )

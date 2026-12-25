@@ -48,6 +48,9 @@ pre { margin: 0; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywher
 label { display: inline-flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 label.check, label.inline { flex-direction: row; align-items: center; gap: 6px; }
 .signin.signed-in label { display: none; }
+.who { font-size: 12px; color: var(--muted); align-self: center; overflow-wrap: anywhere; }
+.who strong { color: var(--ink); font-weight: 600; }
+.not-allowed { margin: 16px 0 0; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); }
 input, select, textarea, button { font: inherit; color: inherit; }
 input, select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 5px 7px; }
 textarea { width: 100%; resize: vertical; }

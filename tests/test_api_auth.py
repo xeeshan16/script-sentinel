@@ -17,6 +17,7 @@ from script_sentinel.api import authorization as authorization_api
 from script_sentinel.api import csp as csp_api
 from script_sentinel.api import evidence as evidence_api
 from script_sentinel.api import findings as findings_api
+from script_sentinel.api import identity as identity_api
 from script_sentinel.api import scans as scans_api
 from script_sentinel.api import sites as sites_api
 from script_sentinel.api.csp import REPORT_PATH
@@ -91,6 +92,7 @@ def _routers() -> list[APIRouter]:
             csp_api,
             evidence_api,
             findings_api,
+            identity_api,
             scans_api,
             sites_api,
         )

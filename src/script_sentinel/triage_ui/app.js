@@ -1,5 +1,7 @@
 // The triage page. Everything goes through the REST API under /v1 with the key or token
 // typed in the sign-in bar; this file holds no data and no rule the API doesn't.
+// GET /v1/whoami says which roles the caller holds where, so the page offers only what
+// the API would allow; the API still checks every change.
 //
 // Rules this file keeps:
 // * Data is hostile (a diff is a skimmer's code, a locator a URL an attacker picked), so
@@ -13,11 +15,13 @@
   const STORAGE_KEY = "script-sentinel.triage.token";
   const SEVERITIES = ["info", "low", "medium", "high", "critical"];
   const TABS = ["approvals", "findings", "inventory", "evidence"];
+  const RANK = { reader: 0, operator: 1, admin: 2 };
 
   const state = {
     token: "",
     actor: "",
     sites: [],
+    whoami: null, // GET v1/whoami, or null if the API doesn't answer it (then offer all)
     site: null,
     tab: "approvals",
     script: null, // the selected pending script's id
@@ -160,6 +164,59 @@
     return state.actor ? { ...fields, actor: state.actor } : fields;
   }
 
+  // --- Roles --------------------------------------------------------------------------------
+
+  /** The caller's role on ``site``: the highest grant naming it or every site. ``undefined``
+   * when unknown (an API without /v1/whoami), ``null`` when there is none. */
+  function roleOn(site) {
+    if (!state.whoami) return undefined;
+    let best = null;
+    for (const grant of state.whoami.roles)
+      if ((grant.site === null || grant.site === site) && (best === null || RANK[grant.role] > RANK[best]))
+        best = grant.role;
+    return best;
+  }
+
+  /** Whether the caller holds ``needed`` on the current site (true when unknown: the API
+   * decides, and the page shows its answer). */
+  function may(needed) {
+    const role = roleOn(state.site);
+    return role === undefined || (role !== null && RANK[role] >= RANK[needed]);
+  }
+
+  /** What to show instead of controls the caller's role doesn't allow. */
+  function notAllowed(what, needed) {
+    const role = roleOn(state.site);
+    return h(
+      "p",
+      { class: "not-allowed" },
+      `${what} needs the ${needed} role. You have ${role ? `the ${role} role` : "no role"} on ${state.site}.`,
+    );
+  }
+
+  function describeRoles(roles) {
+    if (!roles.length) return "no roles";
+    return roles.map((g) => `${g.role} on ${g.site === null ? "every site" : g.site}`).join(", ");
+  }
+
+  function showWho() {
+    const who = $("who");
+    const w = state.whoami;
+    if (!w) {
+      who.hidden = true;
+      return;
+    }
+    const kind = { api_key: "API key", person: "signed in", anonymous: "no authentication" }[w.kind];
+    fill(
+      who,
+      w.actor ? h("strong", {}, w.actor) : null,
+      w.actor ? ` (${kind}) · ` : `${kind} · `,
+      describeRoles(w.roles),
+      w.expires_at ? ` · until ${when(w.expires_at)}` : null,
+    );
+    who.hidden = false;
+  }
+
   function failed(error, where) {
     if (error instanceof ApiError && error.status === 401) {
       notify(`Signed out: ${error.message}`, "error");
@@ -181,6 +238,7 @@
     $("signin").classList.remove("signed-in");
     $("main").hidden = true;
     $("signout").hidden = true;
+    $("who").hidden = true;
     $("connect").hidden = false;
     $("token").disabled = false;
   }
@@ -193,6 +251,10 @@
     let listed;
     try {
       listed = await api("GET", "v1/sites");
+      state.whoami = await api("GET", "v1/whoami").catch((error) => {
+        if (error instanceof ApiError && error.status === 404) return null; // an older API
+        throw error;
+      });
     } catch (error) {
       if (!current()) return;
       state.token = "";
@@ -206,6 +268,7 @@
     if (!current()) return;
     store($("remember").checked ? token : "");
     state.sites = listed.sites;
+    showWho();
     $("token").value = "";
     $("token").disabled = true;
     $("signin").classList.add("signed-in");
@@ -232,6 +295,7 @@
 
   function signOut() {
     state.token = "";
+    state.whoami = null;
     state.site = null;
     state.evidence = null;
     store("");
@@ -444,18 +508,20 @@
       ),
       related,
       inspection,
-      h(
-        "div",
-        { class: "decision" },
-        h("h3", {}, "Approve"),
-        justification,
-        scope,
-        approve,
-        h("h3", {}, "Reject"),
-        reason,
-        reject,
-        result,
-      ),
+      may("admin")
+        ? h(
+            "div",
+            { class: "decision" },
+            h("h3", {}, "Approve"),
+            justification,
+            scope,
+            approve,
+            h("h3", {}, "Reject"),
+            reason,
+            reject,
+            result,
+          )
+        : notAllowed("Approving or rejecting a script", "admin"),
     );
     loadInspection(script, inspection);
     loadRelated(script, related);
@@ -672,10 +738,12 @@
       }
     };
     const actions = [];
-    if (f.status === "open")
+    const operate = may("operator");
+    if (operate && f.status === "open")
       actions.push(button("Acknowledge", "", (b) => act(b, "acknowledge")));
-    if (f.status !== "resolved") actions.push(button("Resolve", "primary", (b) => act(b, "resolve")));
-    else actions.push(button("Reopen", "", (b) => act(b, "reopen")));
+    if (operate && f.status !== "resolved")
+      actions.push(button("Resolve", "primary", (b) => act(b, "resolve")));
+    else if (operate) actions.push(button("Reopen", "", (b) => act(b, "reopen")));
     actions.push(button("Explain", "quiet", (b) => explain(f, b, explanation)));
     fill(
       where,
@@ -700,7 +768,13 @@
         ? [h("h3", {}, "Skimmer verdicts"), verdicts(d.verdicts)]
         : null,
       change(d),
-      h("div", { class: "decision" }, note, h("div", { class: "actions" }, actions), result),
+      h(
+        "div",
+        { class: "decision" },
+        operate ? note : notAllowed("Changing a finding's status", "operator"),
+        h("div", { class: "actions" }, actions),
+        result,
+      ),
       explanation,
     );
   }

@@ -17,6 +17,7 @@ from script_sentinel.api import authorization as authorization_api
 from script_sentinel.api import csp as csp_api
 from script_sentinel.api import evidence as evidence_api
 from script_sentinel.api import findings as findings_api
+from script_sentinel.api import identity as identity_api
 from script_sentinel.api import scans as scans_api
 from script_sentinel.api import sites as sites_api
 from script_sentinel.api.auth import SITE_FILTERED, SITE_ROUTES
@@ -67,10 +68,10 @@ def secured(database_url: str) -> Iterator[TestClient]:
 
 
 def _routes() -> list[tuple[str, str]]:
-    routers = (alerts_api, authorization_api, csp_api, evidence_api, findings_api, scans_api)
+    routers = (alerts_api, authorization_api, csp_api, evidence_api, findings_api, identity_api)
     return sorted(
         (method, route.path)
-        for module in (*routers, sites_api)
+        for module in (*routers, scans_api, sites_api)
         for route in module.router.routes
         if isinstance(route, APIRoute)
         for method in route.methods or ()
