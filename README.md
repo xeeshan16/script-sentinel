@@ -129,7 +129,7 @@ alerted anyone (`warn`).
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429` (per process, or across replicas). The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes, the throttle and shared limits: maintenance) |
 | Sign-in for people | With `SENTINEL_OIDC_ISSUER` set, the API also accepts JWTs from that OpenID Connect issuer, so the audit trail names the person (`oidc:alice@example.com`) and access ends when the provider says so. Groups map to roles, on every site or one (`operator@shop=shop-team`). Asymmetric signatures only, issuer, audience and expiry checked, keys found by discovery, cached and refetched on rotation at most once per 30 seconds. `sentinel oidc check` shows what a token would give. API keys keep working, also while the provider is down | ✅ maintenance |
-| Triage page | `/triage`: a browser page over the same API for the people who make the decisions. Pending scripts with what the heuristics say about each body and their open findings, approve (pinned or any version) or reject with a justification; findings worst first with the severity reasons, verdicts, new hosts and the token diff, acknowledged, resolved with a note, reopened or explained; the inventory; the evidence report with its checks, downloaded exactly as served. It signs in with an API key or a person's token and has no access of its own. Script bodies are hostile, so the page builds no HTML from data and turns no locator into a link, under a strict CSP with trusted types | ✅ maintenance |
+| Triage page | `/triage`: a browser page over the same API for the people who make the decisions. Pending scripts with what the heuristics say about each body and their open findings, approve (pinned or any version) or reject with a justification; findings worst first with the severity reasons, verdicts, new hosts and the token diff, acknowledged, resolved with a note, reopened or explained; the inventory; the evidence report with its checks, downloaded exactly as served. It signs in with an API key, a pasted token or (with an identity provider client) "Sign in with your provider": the authorization code flow with PKCE, exchanged by the service. It has no access of its own, shows who is signed in and offers only the actions their role allows (`GET /v1/whoami`). Script bodies are hostile, so the page builds no HTML from data and turns no locator into a link, under a strict CSP with trusted types | ✅ maintenance |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, cloaking checks by outcome, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks, shared-limit fallbacks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
@@ -1932,10 +1932,13 @@ run for this README.
 
 The people who approve scripts and work findings are often not the ones who use a
 terminal. `/triage` is a page on the API for them: three static files, no build step and
-nothing the API doesn't do. It signs in with an API key or (with `SENTINEL_OIDC_ISSUER`) a
-person's token, and each request it makes is authorized like any other client's, so a
-`reader` sees everything and gets the API's `403` when it tries to approve. The audit trail
-records the key's or the person's name, as it would from the CLI.
+nothing the API doesn't do. It signs in with an API key, or as a person through your
+identity provider (see [Signing in on the page](#signing-in-on-the-page)), and each request
+it makes is authorized like any other client's. It asks `GET /v1/whoami` what the caller
+holds, shows who is signed in and offers only what their role allows: a `reader` sees
+everything but no Approve button, an `operator` works findings but can't approve scripts.
+The API still checks every change. The audit trail records the key's or the person's name,
+as it would from the CLI.
 
 ![The triage page: a critical finding with its severity reasons, skimmer verdicts and the
 token diff](docs/images/triage-findings.png)
@@ -1968,8 +1971,90 @@ HTML string can't reach the DOM even by mistake; a browser test puts
 
 Limits: the key is kept in memory, or in the tab's `sessionStorage` if *Keep for this tab*
 is ticked, and anything that runs on the API's origin could read it there; serve the API
-on its own origin. There is no login page: paste a key, or a token from your provider's
-CLI. `SENTINEL_TRIAGE_UI_ENABLED=false` turns the page off; nothing else changes.
+on its own origin. `SENTINEL_TRIAGE_UI_ENABLED=false` turns the page off; nothing else
+changes.
+
+#### Signing in on the page
+
+With an issuer configured for the API (see
+[Let people sign in with your identity provider](#let-people-sign-in-with-your-identity-provider))
+and a client registered for the page, people sign in on the page itself instead of pasting
+a token:
+
+```console
+$ export SENTINEL_OIDC_ISSUER=http://127.0.0.1:9400 SENTINEL_OIDC_AUDIENCE=script-sentinel,triage
+$ export SENTINEL_OIDC_ROLE_MAP='admin=sec-admins; reader=engineering; operator@demo=shop-team'
+$ export SENTINEL_TRIAGE_OIDC_CLIENT_ID=triage
+$ uv run sentinel serve --port 8080 &
+$ curl -s localhost:8080/triage/config | jq .
+{
+  "sign_in": {
+    "provider": "127.0.0.1",
+    "authorization_endpoint": "http://127.0.0.1:9400/authorize",
+    "client_id": "triage",
+    "scope": "openid email profile",
+    "redirect_uri": "http://localhost:8080/triage",
+    "nonce": true
+  }
+}
+```
+
+The page then shows *Sign in with 127.0.0.1*. It is the authorization code flow with PKCE:
+
+1. The page makes a PKCE verifier, a `state` and a `nonce`, keeps them in the tab's
+   `sessionStorage` and sends the browser to the provider's authorization endpoint.
+2. The provider sends the browser back to `/triage?code=…&state=…`. The page checks the
+   `state` against the one it kept and takes the code out of the address and the history
+   straight away.
+3. It posts the code and the verifier to `POST /triage/token`. The service exchanges them
+   at the provider's token endpoint and checks the token with the same verifier the API
+   uses. The ID token must also carry the tab's nonce. Only then is the token handed back.
+4. The page uses that token as its bearer, as if it had been pasted, and signs out by
+   itself when it expires.
+
+The exchange runs on the service, not in the browser, for three reasons. The page's CSP
+keeps `connect-src 'self'`, so the provider's token endpoint doesn't need CORS. A
+confidential client's secret (`SENTINEL_TRIAGE_OIDC_CLIENT_SECRET`, sent with HTTP Basic)
+never reaches the browser. And a wrong audience, a role map that gives the person nothing,
+or a token minted for another tab is reported at sign-in, not as a `401` on the first
+click. No cookie or session is created, and refresh tokens are dropped.
+
+A real run with the toy issuer (its `/authorize` asks who to be instead of a password) and
+the demo site. Bob is in `engineering` and `shop-team`, so the page offers him the findings
+actions on `demo` but not approvals:
+
+![The triage page after signing in through the identity provider: Bob is named in the
+header with his roles, and the approval controls are replaced by a note that approving
+needs the admin role](docs/images/triage-sign-in.png)
+
+Alice (`sec-admins`) then signed in the same way and approved a script. The page said
+`Approved http://127.0.0.1:8000/js/app.js as oidc:alice@example.com. Recorded in the audit
+trail.` A key gets the same answer from `/v1/whoami`, and a guessed code is refused by the
+provider and counted against the address like a bad key:
+
+```console
+$ curl -s -H "authorization: Bearer $KEY" localhost:8080/v1/whoami
+{"actor":"ci-reader","kind":"api_key","roles":[{"role":"reader","site":null}],"expires_at":null}
+$ V=$(printf 'v%.0s' $(seq 43))    # any 43-character verifier
+$ curl -s localhost:8080/triage/token -H 'content-type: application/json' \
+    -d '{"code":"guess","code_verifier":"'$V'","redirect_uri":"http://localhost:8080/triage","nonce":"0123456789abcdef"}'
+{"detail":"the identity provider refused the sign-in (invalid_grant: unknown or used code)"}
+```
+
+Setting it up with a real provider:
+
+- Register a client for the page with the redirect URL `https://<your host>/triage`. Set
+  `SENTINEL_TRIAGE_OIDC_REDIRECT_URL` if a proxy changes the host or adds a path prefix.
+- With the default `SENTINEL_TRIAGE_OIDC_TOKEN=id_token`, the ID token's audience is the
+  client id, so add it to `SENTINEL_OIDC_AUDIENCE`. The API refuses to start without it.
+  For a provider that issues JWT access tokens for the API, use `access_token`.
+- Make sure the token carries the role claim. Many providers need a scope (`groups`) or a
+  mapper for that: add it to `SENTINEL_TRIAGE_OIDC_SCOPES`.
+- `sentinel_triage_sign_ins_total{outcome}` counts sign-ins: `ok`, `refused`, `rejected`,
+  `nonce`, `no_role`, `malformed`, `throttled` and `unavailable`.
+
+Limits: a sign-in lasts as long as the token, often an hour, and then the person signs in
+again. It was tested against the toy issuer only, not against Keycloak, Entra or Okta.
 
 ### The API
 
@@ -2226,6 +2311,9 @@ each tick, and `sentinel limits prune` does it by hand.
 | `GET` | `/readyz` | Readiness (database ping); `503` when the database is unreachable |
 | `GET` | `/metrics` | Prometheus metrics (unless `SENTINEL_METRICS_ENABLED=false`) |
 | `GET` | `/triage` | The triage page and its two assets (unless `SENTINEL_TRIAGE_UI_ENABLED=false`); it calls `/v1` with the key it is given |
+| `GET` | `/triage/config` | Whether and where the page can send people to sign in (`sign_in` is null without `SENTINEL_TRIAGE_OIDC_CLIENT_ID`) |
+| `POST` | `/triage/token` | Exchange the code the provider sent back (`code`, `code_verifier`, `redirect_uri`, `nonce`) for a checked token; JSON only, `no-store`, failures count against the address |
+| `GET` | `/v1/whoami` | The caller's actor, kind (`api_key`, `person`, `anonymous`), every role held per site, and when the key or token expires |
 | `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`, `respect_robots`, `render_pages`) |
 | `GET` | `/v1/sites` | List sites with page counts |
 | `GET` | `/v1/sites/{name}` | One site |
@@ -2308,6 +2396,11 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_LIMIT_SYNC_SECONDS` | `1` | With the database store: how long a replica reuses its last read of an address before reading it again (`0`: every request). Failures on other replicas show up within this long |
 | `SENTINEL_METRICS_ENABLED` | `true` | Serve Prometheus metrics at `/metrics` on the API |
 | `SENTINEL_TRIAGE_UI_ENABLED` | `true` | Serve the triage page at `/triage`. It has no access of its own: it signs in with a key or token and uses `/v1` |
+| `SENTINEL_TRIAGE_OIDC_CLIENT_ID` | none | The client registered at the identity provider for the triage page; set, the page offers signing in through the provider. Needs `SENTINEL_OIDC_ISSUER` |
+| `SENTINEL_TRIAGE_OIDC_CLIENT_SECRET` | none | The client's secret, for a confidential client. It stays on the server, which does the code exchange |
+| `SENTINEL_TRIAGE_OIDC_SCOPES` | `openid email profile` | Scopes the page asks for; must include `openid`. Add what makes the provider include the role claim |
+| `SENTINEL_TRIAGE_OIDC_TOKEN` | `id_token` | Which token the page uses as its bearer: `id_token` (the client id must then be in `SENTINEL_OIDC_AUDIENCE`) or `access_token` |
+| `SENTINEL_TRIAGE_OIDC_REDIRECT_URL` | `/triage` on the request's address | The page's address as registered at the provider, for when a proxy changes the host or adds a prefix |
 | `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
 | `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
 | `SENTINEL_OTEL_SERVICE_NAME` | `script-sentinel` | `service.name` on traces; the worker appends `-worker` |
@@ -2488,7 +2581,9 @@ src/script_sentinel/
                     OpenAI-compatible LLM client, storage
   auth.py           API keys: issuing, revoking, checking, roles, site scopes
   oidc.py           people's tokens: checks, the issuer's keys, the role map, the actor
+  oidc_login.py     the triage page's sign-in: the provider's endpoints, the code exchange
   api/auth.py       the per-route role and site-scope checks, the throttle, the actor rule
+  api/identity.py   GET /v1/whoami
   triage_ui/        the triage page: HTML, script and styles, served with a strict CSP
   metrics.py        Prometheus metrics (bounded labels) and the ingest gauges
   telemetry.py      OpenTelemetry setup and the tracer the code uses
@@ -2501,7 +2596,8 @@ examples/
   csp-reports/      synthetic report-uri and Reporting API payloads
   csp_load.py       load generator for the report collector
   webhook_receiver.py  a receiver that verifies signatures (demo and CI)
-  oidc_issuer.py    a toy identity provider that signs tokens for anyone (demo and CI)
+  oidc_issuer.py    a toy identity provider that signs tokens for anyone, with a code
+                    flow (demo and CI)
 scripts/e2e.sh      end-to-end test against the Compose stack (CI's e2e job)
 Dockerfile          the API, worker and CLI image (non-root)
 compose.yaml        PostgreSQL, migrations, API, worker; kafka and tracing profiles
@@ -2555,9 +2651,9 @@ knowing before you rely on it:
   location (a probe that only renders and reports bodies), at varied times.
 - **A KMS for the webhook keyring:** wrap a data key with Vault Transit or a cloud KMS
   instead of keeping the keyring in the environment.
-- **Sign-in on the triage page:** an OpenID Connect authorization-code flow (with PKCE),
-  so people don't paste tokens, and the page could show who they are and hide what their
-  role can't do.
+- **Longer sign-ins on the triage page:** a sign-in lasts as long as the provider's
+  token. A server-side session that holds the refresh token would save people signing in
+  again every hour.
 
 ## License
 

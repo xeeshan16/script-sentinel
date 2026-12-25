@@ -168,8 +168,9 @@ jobs:
         env:
           SENTINEL_DATABASE_URL: ${{ env.SENTINEL_TEST_DATABASE_URL }}
           SENTINEL_OIDC_ISSUER: http://127.0.0.1:9400
-          SENTINEL_OIDC_AUDIENCE: script-sentinel
+          SENTINEL_OIDC_AUDIENCE: script-sentinel,triage
           SENTINEL_OIDC_ROLE_MAP: admin=sec-admins; reader=engineering; operator@shop=shop-team
+          SENTINEL_TRIAGE_OIDC_CLIENT_ID: triage
         run: |
           .venv/bin/sentinel db downgrade base
           .venv/bin/sentinel db upgrade
@@ -201,6 +202,27 @@ jobs:
             -H 'content-type: application/json' -d "$policy")" = 201
           curl -sf -H "authorization: Bearer $alice" localhost:8080/v1/sites/shop/audit \
             | jq -e '.events[0].actor == "oidc:alice@example.com"'
+          # The triage page's sign-in: the code flow with PKCE, as the page runs it.
+          config=$(curl -sf localhost:8080/triage/config)
+          jq -e '.sign_in.authorization_endpoint == "http://127.0.0.1:9400/authorize"
+                 and .sign_in.client_id == "triage" and .sign_in.nonce' <<< "$config"
+          redirect=$(jq -r .sign_in.redirect_uri <<< "$config")
+          verifier=$(openssl rand -base64 48 | tr '+/' '-_' | tr -d '=\n')
+          challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '=\n')
+          back=$(curl -s -o /dev/null -w '%{redirect_url}' 127.0.0.1:9400/authorize \
+            -d client_id=triage --data-urlencode "redirect_uri=$redirect" -d state=s1 \
+            -d "code_challenge=$challenge" -d nonce=nonce-0123456789 \
+            -d email=alice@example.com -d groups=sec-admins -d decision=allow)
+          grant=$(sed -n 's/.*[?&]code=\([^&]*\).*/\1/p' <<< "$back")
+          body=$(jq -nc --arg c "$grant" --arg v "$verifier" --arg r "$redirect" \
+            '{code: $c, code_verifier: $v, redirect_uri: $r, nonce: "nonce-0123456789"}')
+          person=$(curl -sf localhost:8080/triage/token -H 'content-type: application/json' -d "$body" \
+            | jq -r .token)
+          curl -sf -H "authorization: Bearer $person" localhost:8080/v1/whoami \
+            | jq -e '.actor == "oidc:alice@example.com" and .kind == "person"
+                     and .roles == [{"role": "admin", "site": null}]'
+          # The code is used up.
+          test "$(code localhost:8080/triage/token -H 'content-type: application/json' -d "$body")" = 400
           # A token for another application is refused; with the issuer gone, keys still work.
           test "$(code -H "authorization: Bearer $other" localhost:8080/v1/sites)" = 401
           kill "$issuer"

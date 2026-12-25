@@ -1909,3 +1909,68 @@ not the ones with a terminal on the host.
   the "What I'd do next" item.
 - The page doesn't know the caller's role, so it offers every action and shows the API's
   `403` when one isn't allowed.
+
+## Maintenance (2026-12-25): signing in on the triage page
+
+From "What I'd do next": an OpenID Connect sign-in on the triage page, so people don't
+paste tokens, and a page that shows who they are and hides what their role can't do.
+
+**What changed**
+
+- `GET /v1/whoami` (`api/identity.py`): the caller's actor, kind (`api_key`, `person`,
+  `anonymous`), every role held per site and when the key or token expires. It needs the
+  reader role and is site-filtered, so a scoped key or a person sees only their own grants.
+  `Principal` now carries the grants and the expiry.
+- The page reads it at sign-in, shows who is signed in, and replaces the approval controls
+  (admin) and the finding status actions (operator) with a note naming the role needed.
+  Against an API without the endpoint it offers everything, as before.
+- Sign-in through the provider (`oidc_login.py`, `SENTINEL_TRIAGE_OIDC_*`): the
+  authorization code flow with PKCE. `GET /triage/config` tells the page where to send
+  people. The page keeps the verifier, state and nonce in the tab's `sessionStorage`, checks
+  the state on the way back, and takes the code out of the address at once.
+  `POST /triage/token` exchanges the code at the provider's token endpoint (HTTP Basic for
+  a confidential client) and checks the token with the API's own verifier, plus the nonce
+  for an ID token. Only then does it hand the token back (`no-store`, no refresh token, no
+  cookie). Refused codes count against the API key throttle. A new metric,
+  `sentinel_triage_sign_ins_total{outcome}`, counts sign-ins. Settings that can't work
+  together stop the API at startup, for example an ID token whose client id isn't an
+  accepted audience. The page signs out by itself when the token expires.
+- The toy issuer gained `/authorize` (a form that asks who to be) and the code grant with
+  PKCE checks. Compose passes the new settings through. The CI identity-provider smoke
+  step now runs the code flow with curl and openssl and checks the token on `/v1/whoami`.
+- Fetching the issuer's documents moved into helpers in `oidc.py`, shared by the key set
+  and the login client.
+
+**Checks**
+
+- `tests/test_api_whoami.py`: keys of each role, an expiring key, a scoped key, auth off,
+  a person's per-site grants, a person without roles.
+- `tests/test_triage_sign_in.py` (48 cases): settings that can't work, the page's
+  configuration (off, on, a configured redirect URL, the provider down), and the exchange
+  against the real toy issuer: success with the token working on the API, a reused code, a
+  wrong verifier, a wrong nonce, no role, bad requests, JSON only, the throttle, access
+  tokens. Against a scripted provider: Basic client authentication with escaping, answers
+  without the token, unacceptable or malformed tokens, sanitized provider errors, 5xx,
+  unreachable, oversized answers, unsafe endpoints.
+- Browser tests (real Chromium): a reader and an operator see only what their role allows,
+  and an API without `/v1/whoami` falls back to the old behaviour. A person signs in through
+  the toy issuer, comes back to the tab their link named with the code gone from the
+  address, approves a script under their own name, and is signed out when the token
+  expires (with a fake clock). A provider-scoped operator sees the findings actions but not
+  approvals. A cancelled sign-in, a planted `?code=` link (never exchanged) and groups with
+  no role are each refused with a clear notice.
+- Locally (2 workers, SQLite + PostgreSQL 16 + Chromium): 1,647 passed, 2 skipped, 99%
+  coverage. ruff, format, strict mypy and build are clean. The CI smoke step was run
+  locally against PostgreSQL and passed.
+- Real run: the demo site on SQLite, the toy issuer and `sentinel serve`, in headless
+  Chromium. Bob (`engineering`, `shop-team`) signed in and saw "operator on demo" and the
+  approval note. Alice (`sec-admins`) signed in and approved a script, recorded as
+  `oidc:alice@example.com`. The README screenshot is from that run.
+
+**Known limitations**
+
+- A sign-in lasts as long as the token; there is no refresh. A server-side session holding
+  the refresh token is the new "What I'd do next" item.
+- Tested against the toy issuer only, not against a hosted provider.
+- The page's role view is fixed at sign-in; a role changed at the provider shows at the
+  next sign-in (the API checks the token on every request either way).
