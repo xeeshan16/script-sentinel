@@ -1974,3 +1974,68 @@ paste tokens, and a page that shows who they are and hides what their role can't
 - Tested against the toy issuer only, not against a hosted provider.
 - The page's role view is fixed at sign-in; a role changed at the provider shows at the
   next sign-in (the API checks the token on every request either way).
+
+## Maintenance (2026-12-27): the webhook keyring wrapped by Vault Transit
+
+From "What I'd do next": a KMS for the webhook keyring. The keys that seal webhook URLs
+and secrets lived in the environment or a mounted file, so the deployment's configuration
+plus a database backup opened every credential.
+
+**What changed**
+
+- `kms.py`: a Vault (or OpenBao) Transit client over httpx. `unwrap` (`decrypt`, and the
+  result must be a 32-byte key), `wrap` (`encrypt`), `rewrap`, `new_data_key`
+  (`datakey/wrapped`, so the plain key never leaves Vault) and `latest_version` (read the
+  key). Errors name the operation, the key and Vault's own message, never the token.
+  HTTPS only, except to localhost; proxy variables are ignored; a private CA can be given.
+- Keyring entries can be `ID=vault:v1:…`. `Keyring.parse` hands such an entry (any value
+  with a `:`, which base64 never has) to an `unwrap` callback and keeps the wrapped text
+  next to the key, so it can be reported and re-wrapped. A duplicate id now stops parsing
+  before anything is sent to Vault. `Keyring`'s repr no longer includes the keys.
+- `Settings.vault_transit()` and `SENTINEL_VAULT_*` (address, Transit key and mount, token
+  or token file, namespace, CA bundle, timeout). A half-configured Vault fails at startup
+  even when nothing is wrapped. `webhook_keyring()` unwraps each wrapped entry once; the
+  API, the worker and the CLI already build the keyring at startup, so a refused or
+  unreachable Vault stops them with the reason (exit 2).
+- CLI: `webhooks keygen --wrap`, `webhooks wrap-keys` (wraps plain entries, re-wraps
+  entries under an older Transit version, prints the keyring in the same order; `--check`
+  exits 8 if anything would change) and `webhooks keyring` (each key's role and how it is
+  stored; `--check` exits 8 while an entry is plain or behind).
+- `examples/vault_transit.py`: a toy Transit engine (versioned AES-256-GCM keys, Vault's
+  JSON shapes, one static token) for the demo and the tests.
+- CI: a `hashicorp/vault:1.18` dev-mode service. The Transit tests run against it, and a
+  new smoke step seals a webhook with a plain key, wraps the keyring, adds a Vault-generated
+  key and reseals, rotates the Transit key and re-wraps, starts the API with the wrapped
+  keyring and reads the webhook's URL, then checks that `serve` and `worker` refuse to start
+  with a revoked token.
+- Compose passes the `SENTINEL_VAULT_*` settings through. README section with real output
+  (against the toy engine), settings table, threat model row.
+
+**Tests**
+
+- `tests/test_kms.py` (52 cases): ciphertext and address rules, the config checks, the
+  client against the toy engine (wrap, unwrap, rotate and rewrap, a wrapped data key,
+  refusals without the token in the message, wrong-length or foreign ciphertext, an
+  unreachable Vault), scripted answers it can't use (no data, non-base64, redirects, long
+  or multi-line error lists), the headers and paths it sends, settings (half-configured,
+  token file), keyrings that mix plain and wrapped entries and still open what the plain key sealed,
+  one Vault request per wrapped key, the API refusing to start with a revoked token, and
+  the three CLI commands through a Transit key rotation. Two of them run the same steps
+  against real Vault when `SENTINEL_TEST_VAULT_ADDR` is set (CI).
+- The first CI run against real Vault (1.18, dev mode) passed, and its log showed Vault
+  folding a revoked token's refusal into a multi-line "2 errors occurred" string. The
+  client now puts that on one line (`HTTP 403: permission denied; invalid token`).
+- Locally (2 workers, SQLite + PostgreSQL 16, no Vault): 1,673 passed, 28 skipped (browser
+  and Vault tests), 98% coverage. ruff, format, strict mypy and build are clean. The new
+  CI smoke step was run locally against the toy engine and passed.
+- Real run: the README's walk-through, against the toy engine and SQLite.
+
+**Known limitations**
+
+- Token authentication only (a static token or the Vault agent's sink file). Vault's
+  Kubernetes or AppRole login and cloud KMS (AWS, Google) are the new "What I'd do next"
+  item.
+- The keys are unwrapped at startup and held in memory; a token revoked later doesn't stop
+  a running process, only the next start.
+- The wrapped key isn't bound to its key id (Transit's associated data isn't used). A
+  relabelled entry just fails to open the rows sealed under its real id.
