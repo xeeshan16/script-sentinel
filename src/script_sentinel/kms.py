@@ -46,6 +46,7 @@ _MOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9][A-Za-z0-9_.-]*)*")
 _KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _MAX_ERROR = 200
+_ERRORS_HEADER = re.compile(r"[0-9]+ errors? occurred:")
 
 
 class KmsError(KeyringError):
@@ -235,5 +236,13 @@ def _errors(response: httpx.Response) -> str:
         return ""
     if not isinstance(errors, list) or not errors:
         return ""
-    text = "; ".join(str(e) for e in errors)
-    return f": {text[:_MAX_ERROR]}"
+    # Vault folds several errors into one multi-line string ("2 errors occurred:\n\t*
+    # permission denied\n\t* invalid token"); a startup error reads better on one line.
+    parts: list[str] = []
+    for error in errors:
+        for line in str(error).splitlines():
+            line = line.strip().removeprefix("* ").strip()
+            if line and not _ERRORS_HEADER.fullmatch(line):
+                parts.append(line)
+    text = "; ".join(parts)
+    return f": {text[:_MAX_ERROR]}" if text else ""

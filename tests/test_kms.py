@@ -202,6 +202,17 @@ def _mock(handler: Any) -> VaultTransit:
         (httpx.Response(500, json={"errors": ["x" * 500]}), "HTTP 500: " + "x" * 200 + "$"),
         (httpx.Response(503, text="<html>"), "HTTP 503$"),
         (httpx.Response(500, json={"errors": []}), "HTTP 500$"),
+        (
+            # What Vault answers to a revoked token.
+            httpx.Response(
+                403,
+                json={
+                    "errors": ["2 errors occurred:\n\t* permission denied\n\t* invalid token\n\n"]
+                },
+            ),
+            "HTTP 403: permission denied; invalid token$",
+        ),
+        (httpx.Response(400, json={"errors": ["a", " ", "b"]}), "HTTP 400: a; b$"),
         (httpx.Response(307, headers={"location": "https://elsewhere.test/"}), "HTTP 307"),
     ],
 )
@@ -562,7 +573,7 @@ def test_real_vault_wraps_unwraps_and_rewraps(vault: tuple[str, httpx.Client]) -
         with pytest.raises(KmsError, match="Vault refused to decrypt"):
             client.unwrap("k1", "vault:v1:" + base64.b64encode(os.urandom(48)).decode())
     bad = TransitConfig(addr=VAULT_ADDR, key="sentinel", token="not-a-token", mount=mount)
-    with VaultTransit(bad) as client, pytest.raises(KmsError, match="HTTP 403"):
+    with VaultTransit(bad) as client, pytest.raises(KmsError, match="HTTP 403: permission denied"):
         client.latest_version()
 
 
