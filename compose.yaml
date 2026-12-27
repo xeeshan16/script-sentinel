@@ -33,8 +33,15 @@ x-sentinel: &sentinel
     SENTINEL_BLOCK_PRIVATE_ADDRESSES: ${SENTINEL_BLOCK_PRIVATE_ADDRESSES:-true}
     SENTINEL_PRIVATE_ADDRESS_ALLOWLIST: ${SENTINEL_PRIVATE_ADDRESS_ALLOWLIST:-}
     # Encrypts webhook URLs and secrets at rest: ID=BASE64 entries from
-    # `sentinel webhooks keygen`, newest first. Empty stores them as given.
+    # `sentinel webhooks keygen`, newest first. Empty stores them as given. Entries can be
+    # wrapped by Vault Transit instead (ID=vault:v1:…, from `keygen --wrap` or
+    # `wrap-keys`); they are unwrapped at startup with the SENTINEL_VAULT_* settings.
     SENTINEL_WEBHOOK_KEYS: ${SENTINEL_WEBHOOK_KEYS:-}
+    SENTINEL_VAULT_ADDR: ${SENTINEL_VAULT_ADDR:-}
+    SENTINEL_VAULT_TOKEN: ${SENTINEL_VAULT_TOKEN:-}
+    SENTINEL_VAULT_TRANSIT_MOUNT: ${SENTINEL_VAULT_TRANSIT_MOUNT:-transit}
+    SENTINEL_VAULT_TRANSIT_KEY: ${SENTINEL_VAULT_TRANSIT_KEY:-}
+    SENTINEL_VAULT_NAMESPACE: ${SENTINEL_VAULT_NAMESPACE:-}
     # Lets people sign in with tokens from an OpenID Connect issuer, next to API keys.
     SENTINEL_OIDC_ISSUER: ${SENTINEL_OIDC_ISSUER:-}
     SENTINEL_OIDC_AUDIENCE: ${SENTINEL_OIDC_AUDIENCE:-}

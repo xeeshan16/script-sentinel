@@ -89,6 +89,7 @@ from script_sentinel.diff import render as render_diff
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.headers import describe as describe_headers
 from script_sentinel.ingest import ConsumeStats, ReportConsumer, Subscriber
+from script_sentinel.kms import VaultTransit
 from script_sentinel.sealing import Keyring, KeyringError
 from script_sentinel.worker import TickStats, build_worker
 
@@ -2823,6 +2824,14 @@ def webhooks_keygen(
         str | None,
         typer.Option("--key-id", help="The new key's id (default: k + today's date)."),
     ] = None,
+    wrap: Annotated[
+        bool,
+        typer.Option(
+            "--wrap",
+            help="Have Vault Transit generate the key and print it wrapped (ID=vault:v1:…); "
+            "the plain key never reaches this machine. Needs SENTINEL_VAULT_*.",
+        ),
+    ] = False,
 ) -> None:
     """Print a new keyring entry (ID=BASE64) for SENTINEL_WEBHOOK_KEYS.
 
@@ -2834,10 +2843,184 @@ def webhooks_keygen(
     kid = key_id or f"k{datetime.now().astimezone():%Y%m%d}"
     try:
         sealing.validate_key_id(kid)
+        if not wrap:
+            typer.echo(f"{kid}={sealing.generate_key()}")
+            return
+        with _require_transit() as transit:
+            typer.echo(f"{kid}={transit.new_data_key()}")
     except KeyringError as exc:
         typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from None
-    typer.echo(f"{kid}={sealing.generate_key()}")
+
+
+def _require_transit(settings: Settings | None = None) -> VaultTransit:
+    """The configured Transit client; raises KeyringError without one."""
+    transit = (settings or Settings()).vault_transit()
+    if transit is None:
+        raise KeyringError(
+            "this needs Vault Transit: set SENTINEL_VAULT_ADDR, SENTINEL_VAULT_TRANSIT_KEY and "
+            "SENTINEL_VAULT_TOKEN (or SENTINEL_VAULT_TOKEN_FILE)"
+        )
+    return transit
+
+
+def _stored_as(value: str | None) -> str:
+    from script_sentinel.kms import wrapped_version
+
+    if value is None:
+        return "plaintext"
+    version = wrapped_version(value)
+    return f"vault v{version}" if version is not None else "wrapped"
+
+
+@webhooks_app.command("keyring")
+def webhooks_keyring(
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help=f"Exit {EXIT_NOT_SEALED} if an entry is stored in plaintext, or wrapped "
+            "under an older version of the Transit key (for CI or a compliance check).",
+        ),
+    ] = False,
+    as_json: JsonOutput = False,
+) -> None:
+    """Show the webhook keyring: each key's id, its role and how it is stored.
+
+    Opens the keyring the way the API and the worker do (unwrapping wrapped entries with
+    Vault Transit), so a key that doesn't unwrap fails here (exit 2). With Vault
+    configured, also reads the Transit key's latest version, to spot entries to re-wrap
+    with `sentinel webhooks wrap-keys`. Keys are never printed.
+    """
+    settings = Settings()
+    try:
+        keyring = settings.webhook_keyring()
+        if keyring is None:
+            raise KeyringError(
+                "no keyring is configured (SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE)"
+            )
+        transit = settings.vault_transit()
+        latest = None
+        if transit is not None:
+            with transit:
+                latest = transit.latest_version()
+    except KeyringError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+    from script_sentinel.kms import wrapped_version
+
+    rows = []
+    for kid in keyring.ids:
+        value = keyring.wrapped_value(kid)
+        version = wrapped_version(value) if value is not None else None
+        rows.append(
+            {
+                "id": kid,
+                "role": "seals" if kid == keyring.primary else "opens",
+                "stored": _stored_as(value),
+                "wrapped_version": version,
+                "current": version is not None and (latest is None or version >= latest),
+            }
+        )
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "transit_key": transit.label if transit is not None else None,
+                    "latest_version": latest,
+                    "keys": rows,
+                },
+                indent=2,
+            )
+        )
+    else:
+        if transit is not None:
+            typer.echo(f"transit key {transit.label}, latest version v{latest}")
+        for row in rows:
+            note = "" if row["current"] else "  (re-wrap: sentinel webhooks wrap-keys)"
+            if row["stored"] == "plaintext":
+                note = "  (wrap it: sentinel webhooks wrap-keys)" if transit else ""
+            typer.echo(f"{row['id']:<20} {row['role']:<6} {row['stored']}{note}")
+    if check and not all(row["current"] for row in rows):
+        raise typer.Exit(code=EXIT_NOT_SEALED)
+
+
+@webhooks_app.command("wrap-keys")
+def webhooks_wrap_keys(
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help=f"Print what would change instead of the keyring, and exit {EXIT_NOT_SEALED} "
+            "if anything would.",
+        ),
+    ] = False,
+    as_json: JsonOutput = False,
+) -> None:
+    """Print the keyring with every entry wrapped by the Transit key's latest version.
+
+    Plain entries are encrypted with Vault Transit; entries wrapped under an older version
+    of the Transit key (after `vault write -f transit/keys/<name>/rotate`) are re-wrapped,
+    which Vault does without returning the key; current ones are kept. The keys themselves
+    don't change, so nothing in the database needs resealing: put the output in
+    SENTINEL_WEBHOOK_KEYS (or its file), in the same order, and restart. What changed goes
+    to stderr.
+    """
+    from script_sentinel.kms import wrapped_version
+    from script_sentinel.sealing import parse_entries
+
+    settings = Settings()
+    try:
+        text = settings.webhook_keys_text()
+        if text is None:
+            raise KeyringError(
+                "no keyring to wrap: set SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE "
+                "(or start one with `sentinel webhooks keygen --wrap`)"
+            )
+        with _require_transit(settings) as transit:
+            # Every entry must open first: a wrapped one from another Transit key, or a
+            # corrupt one, stops here instead of being passed on.
+            keyring = Keyring.parse(text, transit.unwrap)
+            latest = transit.latest_version()
+            keys = dict(keyring.keys)
+            changes = []
+            for kid, value in parse_entries(text):
+                before = keyring.wrapped_value(kid)
+                version = wrapped_version(before) if before is not None else None
+                if before is None:
+                    after, action = transit.wrap(keys[kid]), "wrapped"
+                elif version is not None and version < latest:
+                    after, action = transit.rewrap(before), "rewrapped"
+                else:
+                    after, action = value, "current"
+                changes.append((kid, _stored_as(before), _stored_as(after), action, after))
+    except KeyringError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+    new_text = "\n".join(f"{kid}={after}" for kid, *_, after in changes)
+    changed = sum(1 for change in changes if change[3] != "current")
+    if as_json:
+        report: dict[str, object] = {
+            "transit_key": transit.label,
+            "latest_version": latest,
+            "changed": changed,
+            "keys": [
+                {"id": kid, "before": before, "after": after_label, "action": action}
+                for kid, before, after_label, action, _ in changes
+            ],
+        }
+        if not check:
+            report["keyring"] = new_text
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        out = sys.stdout if check else sys.stderr
+        for kid, before, after_label, action, _ in changes:
+            print(f"{kid:<20} {before:<9} -> {after_label:<9} {action}", file=out)
+        print(f"{changed} of {len(changes)} keys changed ({transit.label}, v{latest})", file=out)
+        if not check:
+            typer.echo(new_text)
+    if check and changed:
+        raise typer.Exit(code=EXIT_NOT_SEALED)
 
 
 @webhooks_app.command("reseal")

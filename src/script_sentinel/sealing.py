@@ -22,6 +22,11 @@ The keys come from the environment or a file (a Docker or Kubernetes secret), ne
 the database, so a copy of the database alone no longer gives away the credentials. A
 process that can read both still can: this protects backups, replicas and read-only
 database access, not a compromised host.
+
+* **Wrapped entries.** An entry can hold its key wrapped by a key service instead
+  (``ID=vault:v1:…``, see :mod:`script_sentinel.kms`). Such a value has a ``:``, which
+  base64 never does; ``parse`` hands it to the ``unwrap`` it is given and keeps only the
+  key that comes back, plus the wrapped text so the entry can be reported and re-wrapped.
 """
 
 from __future__ import annotations
@@ -30,7 +35,8 @@ import base64
 import binascii
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -40,6 +46,10 @@ KEY_BYTES = 32
 NONCE_BYTES = 12
 _KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 _AAD_PREFIX = b"script-sentinel:"
+
+
+Unwrap = Callable[[str, str], bytes]
+"""``unwrap(key id, wrapped value)`` -> the 32-byte key, or raises KeyringError."""
 
 
 class KeyringError(ValueError):
@@ -90,11 +100,35 @@ def _decode_key(kid: str, text: str) -> bytes:
     return raw
 
 
+def is_wrapped_entry(value: str) -> bool:
+    """Whether a keyring entry's value is a wrapped key rather than base64."""
+    return ":" in value
+
+
+def parse_entries(text: str) -> list[tuple[str, str]]:
+    """``(id, value)`` for each ``ID=VALUE`` entry, separated by commas or newlines; ``#``
+    starts a comment. The ids are checked; the values are not decoded."""
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        for item in line.split("#", 1)[0].split(","):
+            item = item.strip()
+            if not item:
+                continue
+            kid, sep, value = item.partition("=")
+            kid = kid.strip()
+            if not sep or not kid:
+                raise KeyringError("keyring entries look like ID=BASE64")
+            entries.append((validate_key_id(kid), value.strip()))
+    return entries
+
+
 @dataclass(frozen=True, slots=True)
 class Keyring:
-    """Keys by id, in order; the first one seals."""
+    """Keys by id, in order; the first one seals. ``wrapped`` keeps, for the entries that
+    were given wrapped, the wrapped value they came from."""
 
-    keys: tuple[tuple[str, bytes], ...]
+    keys: tuple[tuple[str, bytes], ...] = field(repr=False)  # never in a log line
+    wrapped: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.keys:
@@ -107,22 +141,39 @@ class Keyring:
             if len(key) != KEY_BYTES:
                 raise KeyringError(f"key {kid!r} must be {KEY_BYTES} bytes, not {len(key)}")
             seen.add(kid)
+        if any(kid not in seen for kid, _ in self.wrapped):
+            raise KeyringError("a wrapped value names a key that isn't in the keyring")
 
     @classmethod
-    def parse(cls, text: str) -> Keyring:
-        """Entries ``ID=BASE64``, separated by commas or newlines; ``#`` starts a comment."""
-        entries: list[tuple[str, bytes]] = []
-        for line in text.splitlines():
-            for item in line.split("#", 1)[0].split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                kid, sep, encoded = item.partition("=")
-                kid = kid.strip()
-                if not sep or not kid:
-                    raise KeyringError("keyring entries look like ID=BASE64")
-                entries.append((validate_key_id(kid), _decode_key(kid, encoded)))
-        return cls(tuple(entries))
+    def parse(cls, text: str, unwrap: Unwrap | None = None) -> Keyring:
+        """Entries ``ID=BASE64`` (or ``ID=<wrapped>``, opened with ``unwrap``), separated
+        by commas or newlines; ``#`` starts a comment."""
+        entries = parse_entries(text)
+        seen: set[str] = set()
+        for kid, _ in entries:
+            if kid in seen:
+                # Before anything is unwrapped, so a duplicate costs no key-service calls.
+                raise KeyringError(f"key id {kid!r} appears twice")
+            seen.add(kid)
+        keys: list[tuple[str, bytes]] = []
+        wrapped: list[tuple[str, str]] = []
+        for kid, value in entries:
+            if not is_wrapped_entry(value):
+                keys.append((kid, _decode_key(kid, value)))
+                continue
+            if unwrap is None:
+                raise KeyringError(
+                    f"key {kid!r} is wrapped ({value.split(':', 1)[0]}:…), but no key service "
+                    "is configured to unwrap it (set SENTINEL_VAULT_ADDR, "
+                    "SENTINEL_VAULT_TRANSIT_KEY and a Vault token)"
+                )
+            keys.append((kid, unwrap(kid, value)))
+            wrapped.append((kid, value))
+        return cls(tuple(keys), tuple(wrapped))
+
+    def wrapped_value(self, kid: str) -> str | None:
+        """The wrapped value entry ``kid`` was given as, or None if it was given plain."""
+        return next((value for k, value in self.wrapped if k == kid), None)
 
     @property
     def primary(self) -> str:

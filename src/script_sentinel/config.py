@@ -10,8 +10,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from script_sentinel import __version__
 
 if TYPE_CHECKING:
+    import httpx
+
     from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
+    from script_sentinel.kms import VaultTransit
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.oidc import OidcConfig
     from script_sentinel.oidc_login import LoginConfig
@@ -361,6 +364,37 @@ class Settings(BaseSettings):
         description="A file with the same entries, one per line (a Docker or Kubernetes "
         "secret). Not together with webhook_keys.",
     )
+    vault_addr: str | None = Field(
+        default=None,
+        description="HashiCorp Vault (or OpenBao) whose Transit engine wraps the webhook "
+        "keyring: entries `ID=vault:v1:…` are unwrapped there at startup. HTTPS (HTTP only "
+        "for localhost).",
+    )
+    vault_transit_key: str | None = Field(
+        default=None, description="The Transit key that wraps the keyring's data keys."
+    )
+    vault_transit_mount: str = Field(
+        default="transit", description="Where the Transit engine is mounted."
+    )
+    vault_token: SecretStr | None = Field(
+        default=None,
+        description="A Vault token whose policy allows `decrypt` on the key (and `encrypt`, "
+        "`rewrap`, `datakey` and `read` for the CLI commands that wrap keys).",
+    )
+    vault_token_file: str | None = Field(
+        default=None,
+        description="A file holding the token (the Vault agent's sink). Not together with "
+        "vault_token.",
+    )
+    vault_namespace: str | None = Field(
+        default=None, description="Vault Enterprise / HCP namespace, sent as X-Vault-Namespace."
+    )
+    vault_ca_cert: str | None = Field(
+        default=None, description="A CA bundle (PEM) to verify Vault's certificate with."
+    )
+    vault_timeout_seconds: float = Field(
+        default=5.0, gt=0, le=60, description="Deadline for one Vault request."
+    )
     block_private_addresses: bool = Field(
         default=False,
         description="Refuse to download scripts from, or deliver webhooks to, hosts that "
@@ -552,29 +586,91 @@ class Settings(BaseSettings):
         path = Path(self.evidence_signing_key_file).expanduser()
         return Signer(load_private_key(path, self.signing_passphrase()))
 
-    def webhook_keyring(self) -> Keyring | None:
-        """The keyring that seals webhook URLs and secrets, or None to store them as is.
-        Raises KeyringError when the keys can't be read or parsed, so a misconfigured
-        keyring fails at startup. (Checked here rather than when the settings load, so an
-        error never echoes the keys.)"""
-        from script_sentinel.sealing import Keyring, KeyringError
+    def webhook_keys_text(self) -> str | None:
+        """The keyring's entries as configured (keys or wrapped keys), or None without
+        one. Raises KeyringError when they can't be read."""
+        from script_sentinel.sealing import KeyringError
 
         # Empty counts as unset, so Compose can pass ${SENTINEL_WEBHOOK_KEYS:-} through.
         keys = self.webhook_keys.get_secret_value().strip() if self.webhook_keys else ""
         if keys and self.webhook_keys_file:
             raise KeyringError("set SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE, not both")
         if keys:
-            return Keyring.parse(keys)
+            return keys
         if not self.webhook_keys_file:
             return None
         from pathlib import Path
 
         path = Path(self.webhook_keys_file).expanduser()
         try:
-            text = path.read_text(encoding="utf-8")
+            return path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise KeyringError(f"cannot read the webhook keys file {path}: {exc}") from None
-        return Keyring.parse(text)
+
+    def vault_transit(self, transport: httpx.BaseTransport | None = None) -> VaultTransit | None:
+        """The Transit client that wraps the keyring, or None if Vault isn't configured.
+        Raises KeyringError when it is half-configured."""
+        from script_sentinel.kms import TransitConfig, VaultTransit
+        from script_sentinel.sealing import KeyringError
+
+        # Empty strings count as unset (Compose passes ${VAR:-} through).
+        addr = (self.vault_addr or "").strip()
+        key = (self.vault_transit_key or "").strip()
+        token = self.vault_token.get_secret_value().strip() if self.vault_token else ""
+        token_file = (self.vault_token_file or "").strip()
+        if not (addr or key or token or token_file):
+            return None
+        if not addr:
+            raise KeyringError(
+                "SENTINEL_VAULT_TRANSIT_KEY or a Vault token is set without SENTINEL_VAULT_ADDR"
+            )
+        if not key:
+            raise KeyringError("SENTINEL_VAULT_ADDR needs SENTINEL_VAULT_TRANSIT_KEY")
+        if token and token_file:
+            raise KeyringError("set SENTINEL_VAULT_TOKEN or SENTINEL_VAULT_TOKEN_FILE, not both")
+        if token_file:
+            from pathlib import Path
+
+            path = Path(token_file).expanduser()
+            try:
+                token = path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise KeyringError(f"cannot read the Vault token file {path}: {exc}") from None
+        if not token:
+            raise KeyringError(
+                "SENTINEL_VAULT_ADDR needs a token: SENTINEL_VAULT_TOKEN or "
+                "SENTINEL_VAULT_TOKEN_FILE"
+            )
+        config = TransitConfig(
+            addr=addr,
+            key=key,
+            token=token,
+            mount=self.vault_transit_mount,
+            namespace=(self.vault_namespace or "").strip() or None,
+            ca_cert=(self.vault_ca_cert or "").strip() or None,
+            timeout=self.vault_timeout_seconds,
+        )
+        return VaultTransit(config, transport)
+
+    def webhook_keyring(self, transport: httpx.BaseTransport | None = None) -> Keyring | None:
+        """The keyring that seals webhook URLs and secrets, or None to store them as is.
+        Wrapped entries are unwrapped with Vault Transit here, once. Raises KeyringError
+        when the keys can't be read, parsed or unwrapped, so a misconfigured keyring fails
+        at startup. (Checked here rather than when the settings load, so an error never
+        echoes the keys.)"""
+        from script_sentinel.sealing import Keyring, is_wrapped_entry, parse_entries
+
+        text = self.webhook_keys_text()
+        if text is None:
+            return None
+        # Built even when nothing is wrapped, so a half-configured Vault fails here too.
+        transit = self.vault_transit(transport)
+        if transit is None:
+            return Keyring.parse(text)  # raises if an entry is wrapped
+        with transit:
+            if not any(is_wrapped_entry(value) for _, value in parse_entries(text)):
+                return Keyring.parse(text)
+            return Keyring.parse(text, transit.unwrap)
 
     def oidc_config(self) -> OidcConfig | None:
         """How to check people's tokens, or None to accept API keys only. Raises
