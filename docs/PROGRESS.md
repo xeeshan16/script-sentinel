@@ -2039,3 +2039,69 @@ plus a database backup opened every credential.
   a running process, only the next start.
 - The wrapped key isn't bound to its key id (Transit's associated data isn't used). A
   relabelled entry just fails to open the rows sealed under its real id.
+
+## Maintenance (2026-12-29): log in to Vault with AppRole or Kubernetes
+
+Waiting for flag-janitor's repository, so another maintenance day. decision-gate had
+yesterday; today went to script-sentinel. I took half of "Cloud KMS and Vault auth methods
+for the wrapped keyring" from "What I'd do next": the Vault logins. Cloud KMS stays on the
+list.
+
+**The gap.** The wrapped keyring needed a Vault token in the environment or the agent's
+sink file: one more long-lived secret, readable from the same places the keyring used to
+be. And `serve` and `worker` opened the keyring twice at startup (once to fail cleanly,
+once in the app), so they asked Vault twice.
+
+**What shipped**
+
+- `SENTINEL_VAULT_AUTH_METHOD`: `token` (the default, unchanged), `approle` (role ID plus
+  a secret ID from `SENTINEL_VAULT_SECRET_ID` or `SENTINEL_VAULT_SECRET_ID_FILE`) or
+  `kubernetes` (a Vault role and the service account token file). `SENTINEL_VAULT_AUTH_MOUNT`
+  names a mount other than the method's own. Namespace and CA settings apply to the login.
+- `kms.VaultLogin` and a lazy login in `VaultTransit`: it logs in on the first request that
+  needs a token, once, and on close revokes that token with `auth/token/revoke-self`. A
+  token that was given is never revoked. A failed revoke is tolerated (the keys are already
+  in memory and the token still has its TTL) and reported on `VaultTransit.revoked`.
+- One login per process: `create_app(webhook_keyring=…)` and `build_worker(keyring=…)` take
+  the keyring `serve` and `worker` already opened, and `webhooks keyring` reads the Transit
+  version over the same client. A secret ID limited in uses is spent once per start. A
+  keyring with no wrapped entries never logs in.
+- Settings that can't work together stop startup with exit 2: a login method plus a token,
+  AppRole without a secret ID, both secret ID settings, a role setting for the other
+  method, an unknown method, an unreadable or empty token file. A refused login names the
+  method and mount (`Vault refused the AppRole login at auth/approle: HTTP 400: invalid
+  role or secret ID`), never the secret.
+- `examples/vault_transit.py` gained `--approle ROLE_ID=SECRET_ID` and `--kubernetes
+  ROLE=TOKEN_FILE`, the two login endpoints and `revoke-self`, and prints each login and
+  revocation when run from the command line.
+- CI's Vault smoke step now also enables AppRole on real Vault with a decrypt-only policy,
+  runs `worker --once` and `serve` with the secret ID from a file, reads a webhook's URL,
+  checks that the number of tokens in Vault is back where it started (each process revoked
+  its own), and that a wrong secret ID stops startup without echoing it.
+- README section with real output (toy engine), settings rows, Compose pass-through, threat
+  model rows.
+
+**Tests**
+
+- `tests/test_vault_login.py` (52 cases): the login's validation and repr, token-or-login,
+  AppRole and Kubernetes against the toy engine (one lazy login, revoked on close, the
+  revoked token refused), a given token left alone, refused logins without the secret in
+  the message, the requests a login sends (no token header, namespace, custom mount, the
+  issued token on later requests), answers without a token, an unreachable login, failed
+  revokes, every settings combination above, the keyring and the API and worker taking a
+  keyring already opened, and the CLI logging in once per command. One test runs a real
+  AppRole with a decrypt-only policy and checks the token is gone afterwards (CI only).
+- Locally (SQLite + PostgreSQL 16, no Vault): 1,724 passed, 29 skipped (browser and Vault
+  tests), 98% coverage. ruff, format, strict mypy and build are clean. The real-Vault test
+  and the new smoke lines run in CI only: no Vault binary or image is reachable from where
+  this was built.
+- Real run: the README walkthrough, against the toy engine and SQLite.
+
+**Known limitations**
+
+- Kubernetes auth is tested against the toy engine and scripted answers only; CI has no
+  cluster for Vault to review a service account token with.
+- Response-wrapped secret IDs (`wrap_ttl`) aren't unwrapped; mount the plain secret ID, or
+  use the Vault agent and `SENTINEL_VAULT_TOKEN_FILE`.
+- Cloud KMS (AWS, Google) is still the "What I'd do next" item.
+

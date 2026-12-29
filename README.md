@@ -123,7 +123,7 @@ alerted anyone (`warn`).
 | CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report (per process, or shared by every replica through the database), CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
-| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal`; the keyring can stay wrapped by Vault Transit (`keygen --wrap`, `wrap-keys`, `keyring --check`) | ✅ day 10, encryption at rest and Vault Transit in maintenance |
+| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal`; the keyring can stay wrapped by Vault Transit (`keygen --wrap`, `wrap-keys`, `keyring --check`), unwrapped under a token or an AppRole or Kubernetes login whose token is revoked right after | ✅ day 10, encryption at rest and Vault Transit in maintenance |
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly. Cloaking: the bodies the browser received are compared with the fetcher's for the same URLs; when they differ and a second download gets the fetcher's body again, the browser's body is recorded and raises `script.cloaked` with the diff (bodies that change on every request are told apart as `volatile`) | ✅ day 11, cloaking check in maintenance |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
@@ -1690,15 +1690,73 @@ exit 2
 - **The policy** the API and the worker need is `decrypt` on `transit/decrypt/sentinel`.
   The CLI's `wrap-keys` also needs `encrypt`, `rewrap` and `read` on the key, and `keygen
   --wrap` needs `transit/datakey/wrapped/sentinel`; run those with an operator's token.
-- **The token** comes from `SENTINEL_VAULT_TOKEN`, or from `SENTINEL_VAULT_TOKEN_FILE` (a
-  file the Vault agent keeps current, read at startup). Only token authentication is
-  supported. `SENTINEL_VAULT_ADDR` must be HTTPS (HTTP only to localhost) and
-  `SENTINEL_VAULT_CA_CERT` names a private CA; proxy variables are ignored, so the token
-  goes straight to Vault.
+- **The token** comes from `SENTINEL_VAULT_TOKEN`, from `SENTINEL_VAULT_TOKEN_FILE` (a
+  file the Vault agent keeps current, read at startup), or from a login (below).
+  `SENTINEL_VAULT_ADDR` must be HTTPS (HTTP only to localhost) and `SENTINEL_VAULT_CA_CERT`
+  names a private CA; proxy variables are ignored, so the token goes straight to Vault.
 
 This moves the keys out of the deployment's configuration, not out of the process: a
 running API or worker holds them, as it must to sign webhooks, and someone with a token
 allowed to `decrypt` with the key plus the wrapped keyring can unwrap it the same way.
+
+##### Log in with AppRole or Kubernetes instead of a token
+
+A static token in the environment is one more long-lived secret to leak. With
+`SENTINEL_VAULT_AUTH_METHOD`, each process logs in when it starts and gets a token of its
+own: `approle` exchanges a role ID and a secret ID, `kubernetes` the pod's service account
+token. That token is revoked (`auth/token/revoke-self`) as soon as the keys are unwrapped,
+so it exists for the moment it is needed and a copy taken from the process later is
+already dead. Below, the toy engine stands in again, started with an AppRole
+(`python examples/vault_transit.py --approle sentinel-api=0c8f2b6e-demo-secret`); it
+prints each login and revocation. CI runs the same steps against real Vault.
+
+```console
+$ export SENTINEL_VAULT_AUTH_METHOD=approle SENTINEL_VAULT_ROLE_ID=sentinel-api SENTINEL_VAULT_SECRET_ID_FILE=./secret-id
+$ uv run sentinel webhooks keyring --check; echo "exit $?"
+transit key transit/sentinel at http://127.0.0.1:8200, latest version v1
+k2027a               seals  vault v1
+exit 0
+$ uv run sentinel webhooks list
+ops                  enabled  json  >= medium   (all sites)  http://127.0.0.1:9100/hooks
+    events: findings.raised, scan.failed, scan.recovered  secret: whsec_jqym…  stored: encrypted (k2027a)
+$ uv run sentinel worker --once
+$ SENTINEL_VAULT_SECRET_ID_FILE= SENTINEL_VAULT_SECRET_ID=expired uv run sentinel worker --once; echo "exit $?"
+error: key 'k2027a': Vault refused the AppRole login at auth/approle: HTTP 400: invalid role or secret ID
+exit 2
+```
+
+and the engine's side of it:
+
+```console
+toy vault: approle login for 'sentinel-api': token hvs.toy-3a94… issued
+toy vault: token hvs.toy-3a94… revoked by its holder
+toy vault: approle login for 'sentinel-api': token hvs.toy-7162… issued
+toy vault: token hvs.toy-7162… revoked by its holder
+toy vault: approle login for 'sentinel-api': token hvs.toy-68bf… issued
+toy vault: token hvs.toy-68bf… revoked by its holder
+```
+
+- **AppRole:** `SENTINEL_VAULT_ROLE_ID` and the secret ID in `SENTINEL_VAULT_SECRET_ID` or
+  `SENTINEL_VAULT_SECRET_ID_FILE` (a mounted secret). The role's policy is the one above:
+  `decrypt` on the key for the API and the worker.
+- **Kubernetes:** `SENTINEL_VAULT_KUBERNETES_ROLE` names the Vault role bound to the pod's
+  service account; the token is read from
+  `SENTINEL_VAULT_KUBERNETES_TOKEN_FILE` (default
+  `/var/run/secrets/kubernetes.io/serviceaccount/token`). A projected token with Vault as
+  its audience is better than the default one. Vault checks it with the cluster's
+  TokenReview API, so no secret has to be handed to the pod at all.
+- **The mount** defaults to `approle` or `kubernetes`; `SENTINEL_VAULT_AUTH_MOUNT` names
+  another (`auth/clusters/prod`). The namespace and CA settings apply to the login too.
+- **One login per process.** `serve` and `worker` open the keyring once and hand it on, and
+  `webhooks keyring` reads the Transit key's version with the same login, so a secret ID
+  limited in uses (`secret_id_num_uses`) is spent predictably: one use per start. A
+  keyring with no wrapped entries doesn't log in at all.
+- **Misconfiguration stops startup** (exit 2): a login method with a token as well, an
+  AppRole without a secret ID, a missing or empty token file, a role setting for the other
+  method. A refused login names the method and its mount, never the secret.
+- **A failed revoke doesn't stop the process:** the keys are already in memory, and the
+  token still expires at the end of its TTL, so keep the role's `token_ttl` short (a few
+  minutes is plenty).
 
 ### Render pages to see what loads at runtime
 
@@ -2515,6 +2573,13 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_VAULT_TRANSIT_MOUNT` | `transit` | Where the Transit engine is mounted |
 | `SENTINEL_VAULT_TOKEN` | none | The Vault token (`decrypt` on the key for the API and worker) |
 | `SENTINEL_VAULT_TOKEN_FILE` | none | A file holding the token, such as the Vault agent's sink; not together with `SENTINEL_VAULT_TOKEN` |
+| `SENTINEL_VAULT_AUTH_METHOD` | `token` | `token`, or log in for a token of the process's own with `approle` or `kubernetes` (revoked once the keys are unwrapped) |
+| `SENTINEL_VAULT_AUTH_MOUNT` | the method's name | Where the login method is mounted |
+| `SENTINEL_VAULT_ROLE_ID` | none | The AppRole role ID |
+| `SENTINEL_VAULT_SECRET_ID` | none | The AppRole secret ID |
+| `SENTINEL_VAULT_SECRET_ID_FILE` | none | A file holding the secret ID; not together with `SENTINEL_VAULT_SECRET_ID` |
+| `SENTINEL_VAULT_KUBERNETES_ROLE` | none | The Vault role for Kubernetes auth |
+| `SENTINEL_VAULT_KUBERNETES_TOKEN_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | The service account token for Kubernetes auth |
 | `SENTINEL_VAULT_NAMESPACE` | none | Vault Enterprise or HCP namespace (`X-Vault-Namespace`) |
 | `SENTINEL_VAULT_CA_CERT` | none | A PEM CA bundle to verify Vault's certificate with |
 | `SENTINEL_VAULT_TIMEOUT_SECONDS` | `5` | Deadline for one Vault request |
@@ -2731,9 +2796,8 @@ knowing before you rely on it:
 
 - **More vantage points for the cloaking check:** render from more than one network
   location (a probe that only renders and reports bodies), at varied times.
-- **Cloud KMS and Vault auth methods for the wrapped keyring:** AWS KMS or Google Cloud
-  KMS behind the same unwrap step, and Vault's Kubernetes or AppRole login instead of a
-  token.
+- **Cloud KMS for the wrapped keyring:** AWS KMS or Google Cloud KMS behind the same unwrap
+  step, for deployments without Vault.
 - **Longer sign-ins on the triage page:** a sign-in lasts as long as the provider's
   token. A server-side session that holds the refresh token would save people signing in
   again every hour.
