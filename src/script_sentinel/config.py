@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
-    from script_sentinel.kms import VaultTransit
+    from script_sentinel.kms import VaultLogin, VaultTransit
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.oidc import OidcConfig
     from script_sentinel.oidc_login import LoginConfig
@@ -386,6 +386,33 @@ class Settings(BaseSettings):
         description="A file holding the token (the Vault agent's sink). Not together with "
         "vault_token.",
     )
+    vault_auth_method: str | None = Field(
+        default=None,
+        description="How to get the Vault token: `token` (the default: vault_token or "
+        "vault_token_file), `approle` (log in with vault_role_id and a secret ID) or "
+        "`kubernetes` (log in with the pod's service account token under "
+        "vault_kubernetes_role). A token from a login is revoked once the keys are "
+        "unwrapped.",
+    )
+    vault_auth_mount: str | None = Field(
+        default=None,
+        description="Where the login method is mounted (default: `approle` or `kubernetes`).",
+    )
+    vault_role_id: str | None = Field(default=None, description="The AppRole role ID.")
+    vault_secret_id: SecretStr | None = Field(default=None, description="The AppRole secret ID.")
+    vault_secret_id_file: str | None = Field(
+        default=None,
+        description="A file holding the secret ID (a mounted secret). Not together with "
+        "vault_secret_id.",
+    )
+    vault_kubernetes_role: str | None = Field(
+        default=None, description="The Vault role to log in under with Kubernetes auth."
+    )
+    vault_kubernetes_token_file: str = Field(
+        default="/var/run/secrets/kubernetes.io/serviceaccount/token",
+        description="The service account token for Kubernetes auth (a projected token "
+        "with Vault as its audience is better than the default one).",
+    )
     vault_namespace: str | None = Field(
         default=None, description="Vault Enterprise / HCP namespace, sent as X-Vault-Namespace."
     )
@@ -609,68 +636,152 @@ class Settings(BaseSettings):
 
     def vault_transit(self, transport: httpx.BaseTransport | None = None) -> VaultTransit | None:
         """The Transit client that wraps the keyring, or None if Vault isn't configured.
-        Raises KeyringError when it is half-configured."""
+        Raises KeyringError when it is half-configured. Files (a token, a secret ID, a
+        service account token) are read here, so a missing one fails at startup; a login
+        happens only when the first Transit request needs it."""
         from script_sentinel.kms import TransitConfig, VaultTransit
         from script_sentinel.sealing import KeyringError
 
         # Empty strings count as unset (Compose passes ${VAR:-} through).
         addr = (self.vault_addr or "").strip()
         key = (self.vault_transit_key or "").strip()
+        method = (self.vault_auth_method or "").strip().lower()
         token = self.vault_token.get_secret_value().strip() if self.vault_token else ""
         token_file = (self.vault_token_file or "").strip()
-        if not (addr or key or token or token_file):
+        login_fields = {
+            "SENTINEL_VAULT_ROLE_ID": (self.vault_role_id or "").strip(),
+            "SENTINEL_VAULT_SECRET_ID": (
+                self.vault_secret_id.get_secret_value().strip() if self.vault_secret_id else ""
+            ),
+            "SENTINEL_VAULT_SECRET_ID_FILE": (self.vault_secret_id_file or "").strip(),
+            "SENTINEL_VAULT_KUBERNETES_ROLE": (self.vault_kubernetes_role or "").strip(),
+            "SENTINEL_VAULT_AUTH_MOUNT": (self.vault_auth_mount or "").strip(),
+        }
+        if not (addr or key or method or token or token_file or any(login_fields.values())):
             return None
         if not addr:
             raise KeyringError(
-                "SENTINEL_VAULT_TRANSIT_KEY or a Vault token is set without SENTINEL_VAULT_ADDR"
+                "SENTINEL_VAULT_TRANSIT_KEY or a Vault credential is set without "
+                "SENTINEL_VAULT_ADDR"
             )
         if not key:
             raise KeyringError("SENTINEL_VAULT_ADDR needs SENTINEL_VAULT_TRANSIT_KEY")
-        if token and token_file:
-            raise KeyringError("set SENTINEL_VAULT_TOKEN or SENTINEL_VAULT_TOKEN_FILE, not both")
-        if token_file:
-            from pathlib import Path
-
-            path = Path(token_file).expanduser()
-            try:
-                token = path.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeDecodeError) as exc:
-                raise KeyringError(f"cannot read the Vault token file {path}: {exc}") from None
-        if not token:
+        if method not in {"", "token", "approle", "kubernetes"}:
             raise KeyringError(
-                "SENTINEL_VAULT_ADDR needs a token: SENTINEL_VAULT_TOKEN or "
-                "SENTINEL_VAULT_TOKEN_FILE"
+                f"SENTINEL_VAULT_AUTH_METHOD {self.vault_auth_method!r} is not token, approle "
+                "or kubernetes"
             )
-        config = TransitConfig(
-            addr=addr,
-            key=key,
-            token=token,
-            mount=self.vault_transit_mount,
-            namespace=(self.vault_namespace or "").strip() or None,
-            ca_cert=(self.vault_ca_cert or "").strip() or None,
-            timeout=self.vault_timeout_seconds,
-        )
-        return VaultTransit(config, transport)
+        config_fields: dict[str, Any] = {
+            "addr": addr,
+            "key": key,
+            "mount": self.vault_transit_mount,
+            "namespace": (self.vault_namespace or "").strip() or None,
+            "ca_cert": (self.vault_ca_cert or "").strip() or None,
+            "timeout": self.vault_timeout_seconds,
+        }
+        if method in {"", "token"}:
+            stray = [name for name, value in login_fields.items() if value]
+            if stray:
+                raise KeyringError(
+                    f"{stray[0]} is for logging in: set SENTINEL_VAULT_AUTH_METHOD to approle "
+                    "or kubernetes"
+                )
+            config_fields["token"] = _vault_token(token, token_file)
+        else:
+            if token or token_file:
+                raise KeyringError(
+                    f"SENTINEL_VAULT_AUTH_METHOD={method} logs in for a token: don't set "
+                    "SENTINEL_VAULT_TOKEN or SENTINEL_VAULT_TOKEN_FILE as well"
+                )
+            config_fields["login"] = self._vault_login(method, login_fields)
+        return VaultTransit(TransitConfig(**config_fields), transport)
 
-    def webhook_keyring(self, transport: httpx.BaseTransport | None = None) -> Keyring | None:
+    def _vault_login(self, method: str, fields: dict[str, str]) -> VaultLogin:
+        from script_sentinel.kms import VaultLogin
+        from script_sentinel.sealing import KeyringError
+
+        mount = fields["SENTINEL_VAULT_AUTH_MOUNT"]
+        if method == "approle":
+            if fields["SENTINEL_VAULT_KUBERNETES_ROLE"]:
+                raise KeyringError(
+                    "SENTINEL_VAULT_KUBERNETES_ROLE is for SENTINEL_VAULT_AUTH_METHOD=kubernetes"
+                )
+            role_id = fields["SENTINEL_VAULT_ROLE_ID"]
+            if not role_id:
+                raise KeyringError(
+                    "SENTINEL_VAULT_AUTH_METHOD=approle needs SENTINEL_VAULT_ROLE_ID"
+                )
+            secret, secret_file = (
+                fields["SENTINEL_VAULT_SECRET_ID"],
+                fields["SENTINEL_VAULT_SECRET_ID_FILE"],
+            )
+            if secret and secret_file:
+                raise KeyringError(
+                    "set SENTINEL_VAULT_SECRET_ID or SENTINEL_VAULT_SECRET_ID_FILE, not both"
+                )
+            if secret_file:
+                secret = _read_secret_file(secret_file, "the Vault secret ID file")
+            if not secret:
+                raise KeyringError(
+                    "SENTINEL_VAULT_AUTH_METHOD=approle needs a secret ID: "
+                    "SENTINEL_VAULT_SECRET_ID or SENTINEL_VAULT_SECRET_ID_FILE"
+                )
+            return VaultLogin("approle", role_id, secret, mount)
+        for name in (
+            "SENTINEL_VAULT_ROLE_ID",
+            "SENTINEL_VAULT_SECRET_ID",
+            "SENTINEL_VAULT_SECRET_ID_FILE",
+        ):
+            if fields[name]:
+                raise KeyringError(f"{name} is for SENTINEL_VAULT_AUTH_METHOD=approle")
+        role = fields["SENTINEL_VAULT_KUBERNETES_ROLE"]
+        if not role:
+            raise KeyringError(
+                "SENTINEL_VAULT_AUTH_METHOD=kubernetes needs SENTINEL_VAULT_KUBERNETES_ROLE"
+            )
+        jwt = _read_secret_file(
+            self.vault_kubernetes_token_file, "the Kubernetes service account token"
+        )
+        if not jwt:
+            raise KeyringError(
+                f"the Kubernetes service account token {self.vault_kubernetes_token_file} is empty"
+            )
+        return VaultLogin("kubernetes", role, jwt, mount)
+
+    def webhook_keyring(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        *,
+        transit: VaultTransit | None = None,
+    ) -> Keyring | None:
         """The keyring that seals webhook URLs and secrets, or None to store them as is.
         Wrapped entries are unwrapped with Vault Transit here, once. Raises KeyringError
         when the keys can't be read, parsed or unwrapped, so a misconfigured keyring fails
         at startup. (Checked here rather than when the settings load, so an error never
-        echoes the keys.)"""
-        from script_sentinel.sealing import Keyring, is_wrapped_entry, parse_entries
+        echoes the keys.) A ``transit`` passed in is used, and left open, instead of a new
+        one: a caller with more Transit requests to make logs in once."""
+        from script_sentinel.sealing import Keyring
 
         text = self.webhook_keys_text()
         if text is None:
             return None
+        if transit is not None:
+            return self._open_keyring(text, transit)
         # Built even when nothing is wrapped, so a half-configured Vault fails here too.
         transit = self.vault_transit(transport)
         if transit is None:
             return Keyring.parse(text)  # raises if an entry is wrapped
         with transit:
-            if not any(is_wrapped_entry(value) for _, value in parse_entries(text)):
-                return Keyring.parse(text)
-            return Keyring.parse(text, transit.unwrap)
+            return self._open_keyring(text, transit)
+
+    @staticmethod
+    def _open_keyring(text: str, transit: VaultTransit) -> Keyring:
+        from script_sentinel.sealing import Keyring, is_wrapped_entry, parse_entries
+
+        # Only a keyring with wrapped entries asks Vault (and logs in) at all.
+        if not any(is_wrapped_entry(value) for _, value in parse_entries(text)):
+            return Keyring.parse(text)
+        return Keyring.parse(text, transit.unwrap)
 
     def oidc_config(self) -> OidcConfig | None:
         """How to check people's tokens, or None to accept API keys only. Raises
@@ -741,3 +852,34 @@ class Settings(BaseSettings):
         from script_sentinel.netguard import AddressGuard, parse_networks
 
         return AddressGuard(allowed=parse_networks(self.private_address_allowlist.split(",")))
+
+
+def _read_secret_file(name: str, what: str) -> str:
+    """The stripped contents of a mounted secret; raises KeyringError (naming the file,
+    never its contents) when it can't be read."""
+    from pathlib import Path
+
+    from script_sentinel.sealing import KeyringError
+
+    path = Path(name).expanduser()
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise KeyringError(f"cannot read {what} {path}: {exc}") from None
+
+
+def _vault_token(token: str, token_file: str) -> str:
+    """The token for token authentication, from the setting or its file."""
+    from script_sentinel.sealing import KeyringError
+
+    if token and token_file:
+        raise KeyringError("set SENTINEL_VAULT_TOKEN or SENTINEL_VAULT_TOKEN_FILE, not both")
+    if token_file:
+        token = _read_secret_file(token_file, "the Vault token file")
+    if not token:
+        raise KeyringError(
+            "SENTINEL_VAULT_ADDR needs a token: SENTINEL_VAULT_TOKEN or "
+            "SENTINEL_VAULT_TOKEN_FILE, or a login (SENTINEL_VAULT_AUTH_METHOD=approle or "
+            "kubernetes)"
+        )
+    return token

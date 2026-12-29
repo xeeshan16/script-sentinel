@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from types import EllipsisType
 
 import httpx
 from fastapi import FastAPI, Request, status
@@ -33,6 +34,7 @@ from script_sentinel.oidc import TokenVerifier
 from script_sentinel.oidc_login import LoginClient
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
+from script_sentinel.sealing import Keyring
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
 from script_sentinel.triage_ui import triage_ui_router
 
@@ -99,10 +101,13 @@ def create_app(
     renderer: Renderer | None = None,
     explainer: Explainer | None = None,
     oidc_transport: httpx.AsyncBaseTransport | None = None,
+    webhook_keyring: Keyring | EllipsisType | None = ...,
 ) -> FastAPI:
     """Build the app. ``transport`` replaces the network for page fetches, ``publisher``
     the Kafka producer in kafka mode, and ``renderer`` and ``explainer`` the configured
-    ones; ``oidc_transport`` replaces the network to the identity provider (tests)."""
+    ones; ``oidc_transport`` replaces the network to the identity provider (tests).
+    ``webhook_keyring`` is the keyring the caller already opened (``serve`` does, to stop
+    with a clean message), so Vault isn't asked twice; by default it is opened here."""
     settings = settings or Settings()
     limits = settings.fetch_limits()
     if renderer is None:
@@ -112,7 +117,8 @@ def create_app(
     # Loaded now, so a missing or unreadable key stops the API from starting.
     evidence_signer = settings.make_evidence_signer()
     # Likewise for the keys that seal webhook URLs and secrets.
-    webhook_keyring = settings.webhook_keyring()
+    if isinstance(webhook_keyring, EllipsisType):
+        webhook_keyring = settings.webhook_keyring()
     # The issuer's keys are fetched on first use, so the API starts (and takes API keys)
     # while the identity provider is down.
     oidc_config = settings.oidc_config()

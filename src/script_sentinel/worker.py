@@ -28,6 +28,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import EllipsisType
 from typing import Any
 
 import httpx
@@ -42,6 +43,7 @@ from script_sentinel.fetch import PageFetcher
 from script_sentinel.limitstore import SharedBuckets
 from script_sentinel.metrics import WORKER_TICKS
 from script_sentinel.render import Renderer
+from script_sentinel.sealing import Keyring
 from script_sentinel.sites import SiteError
 from script_sentinel.webhooks import Dispatcher, DispatchStats, HttpSender, Sender
 
@@ -272,9 +274,12 @@ def build_worker(
     renderer: Renderer | None = None,
     clock: Callable[[], datetime] = utcnow,
     rng: Callable[[], float] | None = None,
+    keyring: Keyring | EllipsisType | None = ...,
 ) -> Worker:
     """A worker configured from settings. ``transport`` replaces the network for page
     fetches, ``sender`` for webhooks and ``renderer`` the configured renderer (tests).
+    ``keyring`` is a webhook keyring the caller already opened (by default it is opened
+    here, which may mean asking Vault).
     :meth:`Worker.aclose` closes the renderer and an HttpSender the caller didn't pass in."""
     limits = settings.fetch_limits()
     guard = settings.address_guard()
@@ -292,7 +297,7 @@ def build_worker(
         policy=settings.delivery_policy(),
         clock=clock,
         rng=rng,
-        keyring=settings.webhook_keyring(),
+        keyring=settings.webhook_keyring() if isinstance(keyring, EllipsisType) else keyring,
     )
     worker = Worker(
         sessionmaker,

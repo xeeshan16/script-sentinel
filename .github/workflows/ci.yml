@@ -600,6 +600,35 @@ jobs:
           SENTINEL_VAULT_TOKEN=revoked .venv/bin/sentinel worker --once
           test $? -eq 2
           set -e
+          # AppRole instead of a token: a role whose policy only decrypts with the key.
+          vault -X POST "$VAULT/v1/sys/auth/smoke-approle" -d '{"type": "approle"}'
+          vault -X PUT "$VAULT/v1/sys/policies/acl/smoke-sentinel" \
+            -d '{"policy": "path \"smoke-transit/decrypt/sentinel\" { capabilities = [\"update\"] }"}'
+          vault -X POST "$VAULT/v1/auth/smoke-approle/role/sentinel" -d '{"token_policies": ["smoke-sentinel"]}'
+          role_id=$(vault "$VAULT/v1/auth/smoke-approle/role/sentinel/role-id" | jq -r .data.role_id)
+          vault -X POST "$VAULT/v1/auth/smoke-approle/role/sentinel/secret-id" | jq -r .data.secret_id > secret-id
+          tokens() { vault -X LIST "$VAULT/v1/auth/token/accessors" | jq '.data.keys | length'; }
+          before=$(tokens)
+          export SENTINEL_VAULT_TOKEN= SENTINEL_VAULT_AUTH_METHOD=approle SENTINEL_VAULT_AUTH_MOUNT=smoke-approle \
+            SENTINEL_VAULT_ROLE_ID="$role_id" SENTINEL_VAULT_SECRET_ID_FILE="$PWD/secret-id"
+          .venv/bin/sentinel worker --once
+          .venv/bin/sentinel serve --port 8082 &
+          server=$!
+          for _ in $(seq 1 30); do curl -sf localhost:8082/readyz >/dev/null && break; sleep 1; done
+          curl -H "$auth" -sf localhost:8082/v1/webhooks | jq -e '.webhooks[0].credentials_error == null'
+          kill "$server"
+          # Each process logged in once and revoked its token as soon as it had the keys.
+          test "$(tokens)" -eq "$before"
+          # A wrong secret ID stops startup, naming the login and not the secret.
+          set +e
+          SENTINEL_VAULT_SECRET_ID_FILE= SENTINEL_VAULT_SECRET_ID=wrong-secret \
+            .venv/bin/sentinel worker --once 2> err.txt
+          test $? -eq 2
+          set -e
+          grep -q 'Vault refused the AppRole login at auth/smoke-approle' err.txt
+          if grep -q wrong-secret err.txt; then exit 1; fi
+          rm -f secret-id err.txt
+          vault -X DELETE "$VAULT/v1/sys/auth/smoke-approle"
           vault -X DELETE "$VAULT/v1/sys/mounts/smoke-transit"
 
       - name: Smoke test rendering against the fixture site

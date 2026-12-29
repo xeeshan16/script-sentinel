@@ -207,7 +207,7 @@ def serve(
     from script_sentinel.telemetry import configure_tracing
 
     settings = Settings()
-    _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
+    keyring = _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
     _oidc_config(settings)  # so does a half-configured identity provider
     provider = configure_tracing(settings)
     if settings.auth_mode == "off":
@@ -217,7 +217,12 @@ def serve(
             err=True,
         )
     try:
-        uvicorn.run(create_app(settings), host=host, port=port, log_level=settings.log_level)
+        uvicorn.run(
+            create_app(settings, webhook_keyring=keyring),
+            host=host,
+            port=port,
+            log_level=settings.log_level,
+        )
     finally:
         if provider is not None:
             provider.shutdown()
@@ -2859,7 +2864,8 @@ def _require_transit(settings: Settings | None = None) -> VaultTransit:
     if transit is None:
         raise KeyringError(
             "this needs Vault Transit: set SENTINEL_VAULT_ADDR, SENTINEL_VAULT_TRANSIT_KEY and "
-            "SENTINEL_VAULT_TOKEN (or SENTINEL_VAULT_TOKEN_FILE)"
+            "SENTINEL_VAULT_TOKEN (or SENTINEL_VAULT_TOKEN_FILE, or a login with "
+            "SENTINEL_VAULT_AUTH_METHOD)"
         )
     return transit
 
@@ -2894,16 +2900,15 @@ def webhooks_keyring(
     """
     settings = Settings()
     try:
-        keyring = settings.webhook_keyring()
-        if keyring is None:
-            raise KeyringError(
-                "no keyring is configured (SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE)"
-            )
+        # One client for both steps, so a login (AppRole, Kubernetes) happens once.
         transit = settings.vault_transit()
-        latest = None
-        if transit is not None:
-            with transit:
-                latest = transit.latest_version()
+        with transit if transit is not None else contextlib.nullcontext():
+            keyring = settings.webhook_keyring(transit=transit)
+            if keyring is None:
+                raise KeyringError(
+                    "no keyring is configured (SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE)"
+                )
+            latest = transit.latest_version() if transit is not None else None
     except KeyringError as exc:
         typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from None
@@ -3295,7 +3300,7 @@ def worker_run(
     from script_sentinel.telemetry import configure_tracing
 
     settings = Settings()
-    _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
+    keyring = _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
     provider = configure_tracing(settings, service_name=f"{settings.otel_service_name}-worker")
     port = metrics_port or settings.worker_metrics_port
     if port is not None:
@@ -3305,7 +3310,7 @@ def worker_run(
 
     async def main() -> None:
         engine = make_engine(_url(url), pool_pre_ping=True)
-        worker = build_worker(settings, engine)
+        worker = build_worker(settings, engine, keyring=keyring)
         try:
             if once:
                 _print_tick(await worker.tick(), as_json=as_json)
