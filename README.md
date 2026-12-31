@@ -123,7 +123,7 @@ alerted anyone (`warn`).
 | CSP reports | `report-uri` and Reporting API collector: schema validation, body-size and batch limits, a per-site rate limit charged per report (per process, or shared by every replica through the database), CORS for the site's own origins; reports normalized (queries, referrers and `data:` bodies never stored), extension noise and foreign pages dropped, duplicates folded into fingerprinted groups with counts | ✅ day 7 |
 | High-volume ingest | Three modes: direct (written in the request), buffered (an in-process buffer flushed in batches, bounded, `503` with `Retry-After` when full or while the database is down) and Kafka (published with `acks=all`, applied by `sentinel csp consume` with offsets stored in the same transaction, so redelivery never double-counts). Batches merge requests into one key-ordered upsert per group, safe for concurrent writers. Hourly rollups per directive and blocked host, compared with the previous window | ✅ day 8 |
 | CSP builder | A policy suggestion whose script sources come only from approved scripts (host sources at origin, directory or URL granularity, SHA-384 hashes for inline blocks and import maps, or a per-response nonce), plus report-derived sources for images, styles, fonts and frames above a report threshold; hosts named by high-severity findings are never added. Every source says where it came from, and what was left out says why. A CSP Level 3 evaluator decides each script on each page against the deployed enforced, `<meta>` and report-only policies, the suggestion and any candidate: approved scripts a policy would block, unapproved ones it lets run. A rollout checklist (static nonces, missing reporting, weak sources, pinned scripts without SRI, unexplained script violations) gates enforcement with `--fail-if-not-ready` | ✅ day 9 |
-| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal`; the keyring can stay wrapped by Vault Transit (`keygen --wrap`, `wrap-keys`, `keyring --check`), unwrapped under a token or an AppRole or Kubernetes login whose token is revoked right after | ✅ day 10, encryption at rest and Vault Transit in maintenance |
+| Worker and alerts | `sentinel worker` scans each site when due (every `scan_interval_hours`, at most 168) and posts webhooks; any number of workers share a PostgreSQL database through advisory locks and `SKIP LOCKED`. Failed scans back off exponentially with jitter, alert once per streak after `SENTINEL_SCAN_FAILURE_ALERT_AFTER` failures, and announce the recovery. A scan's findings are queued in the scan's own transaction (a transactional outbox), then delivered at least once with retries, `Retry-After`, leases and a fencing check. Webhooks are signed with the Standard Webhooks HMAC-SHA256 scheme, filtered by site, event and severity, and sent as JSON or a Slack-compatible message. Schedules show 7-day (11.6.1) compliance; pause, resume and run-now. With `SENTINEL_WEBHOOK_KEYS`, webhook URLs and secrets are stored encrypted (AES-256-GCM, bound to their row and field) and keys rotate with `webhooks reseal`; the keyring can stay wrapped by Vault Transit (`keygen --wrap`, `wrap-keys`, `keyring --check`), unwrapped under a token or an AppRole or Kubernetes login whose token is revoked right after, or by AWS KMS with each entry bound to its id | ✅ day 10, encryption at rest, Vault Transit and AWS KMS in maintenance |
 | Dynamic scripts | Opt-in per site: each page is also loaded in headless Chromium (Playwright, an optional extra) behind a `Renderer` interface with a deterministic fake for tests. A `MutationObserver` in an isolated world (invisible to page scripts) records every `<script>` element that enters the document, the browser's network events add module imports, and CDP initiators name the script that loaded each one. Scripts only the running page had are merged into the static inventory as `injected` or `imported`, then fetched, versioned, authorized and judged like the rest; one that removes its own element after loading is flagged. The page's first render is a baseline, a failed render keeps the static inventory, navigations off the allowlist are stopped, and images, media and fonts are never downloaded. The CSP evaluator treats rendered scripts as not parser-inserted, so `'strict-dynamic'` is judged correctly. Cloaking: the bodies the browser received are compared with the fetcher's for the same URLs; when they differ and a second download gets the fetcher's body again, the browser's body is recorded and raises `script.cloaked` with the diff (bodies that change on every request are told apart as `volatile`) | ✅ day 11, cloaking check in maintenance |
 | Evidence (6.4.3 / 11.6.1) | `sentinel evidence export` (and `GET /v1/sites/{name}/evidence`) for any period up to 400 days, as JSON or a Markdown report rendered from it: every page's inventories, failures and longest gap between successful checks (from the last one before the period), its security headers and when they changed; the inventory of each page's last check with the status each script had then, who decided and the justification (the decision's or its policy's), the body's SHA-384 and SRI value and the `integrity` result; scans, findings with how and when they were handled, alerts with delivery outcomes and the webhooks that get them (never their URLs or secrets), and the audit trail's verified head as of the period's end. Ten pass/warn/fail checks tied to a requirement point at gaps (`--fail-on-gaps` exits 7); they are not a compliance verdict. A SHA-256 digest covers the document: `evidence verify` finds edits to the file, and `--against-db` finds a trail that was edited, cut short or rebuilt since. With a signing key (`sentinel evidence keygen`, `--signing-key` or `SENTINEL_EVIDENCE_SIGNING_KEY_FILE`, also for the API) exports carry an Ed25519 signature, and `evidence verify --public-key` accepts only exports signed by a key the assessor trusts | ✅ day 12, signing in maintenance |
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
@@ -1758,6 +1758,81 @@ toy vault: token hvs.toy-68bf… revoked by its holder
   token still expires at the end of its TTL, so keep the role's `token_ttl` short (a few
   minutes is plenty).
 
+#### Or keep it wrapped by AWS KMS
+
+On AWS without Vault, `SENTINEL_AWS_KMS_KEY_ID` names a KMS key (an id, an ARN or an
+`alias/…`) and entries are `ID=aws-kms:…` instead, the same envelope: the data key
+encrypted under a KMS key that never leaves KMS, unwrapped once at startup. The same
+commands work (`keygen --wrap`, `wrap-keys`, `keyring --check`). Below, KMS is
+[moto](https://github.com/getmoto/moto)'s server on loopback (`moto_server -p 5055`, in the
+dev dependencies), so the error texts are moto's; CI runs the same steps against it with
+signatures and IAM policies enforced, the API and the worker running as a user that may
+only `kms:Decrypt`.
+
+```console
+$ export SENTINEL_AWS_KMS_KEY_ID=alias/sentinel SENTINEL_AWS_REGION=eu-west-1 SENTINEL_AWS_KMS_ENDPOINT=http://127.0.0.1:5055
+$ uv run sentinel webhooks keyring --check; echo "exit $?"
+aws kms key alias/sentinel in eu-west-1 at http://127.0.0.1:5055
+k2026a               seals  plaintext  (wrap it: sentinel webhooks wrap-keys)
+exit 8
+$ uv run sentinel webhooks wrap-keys > keys.wrapped
+k2026a               plaintext -> aws kms   wrapped
+1 of 1 keys changed (alias/sentinel in eu-west-1 at http://127.0.0.1:5055)
+$ cut -c1-44 keys.wrapped
+k2026a=aws-kms:MzhhMDRhZGItOGQyNy00ZDkzLTk1M
+$ export SENTINEL_WEBHOOK_KEYS="$(cat keys.wrapped)"
+$ uv run sentinel webhooks list
+ops                  enabled  json  >= medium   (all sites)  http://127.0.0.1:9100/hooks
+    events: findings.raised, scan.failed, scan.recovered  secret: whsec_q15s…  stored: encrypted (k2026a)
+$ sed 's/^k2026a=/k2026b=/' keys.wrapped > keys.swapped
+$ SENTINEL_WEBHOOK_KEYS="$(cat keys.swapped)" uv run sentinel worker --once; echo "exit $?"
+error: key 'k2026b': KMS refused to decrypt with alias/sentinel: InvalidCiphertextException (wrapped for another entry id, under another KMS key, or corrupt; to move entries from an old key run `sentinel webhooks wrap-keys --from-key <old key>`)
+exit 2
+```
+
+Moving to another KMS key (a new key in another account, say, or an alias pointed at a new
+key) is explicit. Under the new key the old entries don't open, and `wrap-keys --from-key`
+re-encrypts them (KMS's `ReEncrypt`, so the key isn't returned):
+
+```console
+$ export SENTINEL_AWS_KMS_KEY_ID=alias/sentinel-2027
+$ uv run sentinel webhooks keyring; echo "exit $?"
+error: key 'k2026a': KMS refused to decrypt with alias/sentinel-2027: AccessDeniedException: The ciphertext refers to a customer master key that does not exist, does not exist in this region, or you are not allowed to access. (wrapped for another entry id, under another KMS key, or corrupt; to move entries from an old key run `sentinel webhooks wrap-keys --from-key <old key>`)
+exit 2
+$ uv run sentinel webhooks wrap-keys --from-key alias/sentinel > keys.wrapped
+k2026a               aws kms   -> aws kms   rewrapped
+1 of 1 keys changed (alias/sentinel-2027 in eu-west-1 at http://127.0.0.1:5055)
+$ export SENTINEL_WEBHOOK_KEYS="$(cat keys.wrapped)"
+$ uv run sentinel webhooks keyring --check; echo "exit $?"
+aws kms key alias/sentinel-2027 in eu-west-1 at http://127.0.0.1:5055
+k2026a               seals  aws kms
+exit 0
+```
+
+- **Each entry is bound to its id.** Every wrap carries the encryption context
+  `{"service": "script-sentinel", "keyring_entry": "<id>"}`, so KMS opens a value only
+  under the id it was made for: entries swapped or pasted under another id stop startup
+  (above) instead of sealing with the wrong key. The context is in CloudTrail too, so each
+  `Decrypt` there says which entry it was for, and a key policy can require it
+  (`kms:EncryptionContext:service`).
+- **Each unwrap is pinned to the configured key** (`Decrypt` names `KeyId`), so an entry
+  under any other key is refused, even one the process's role could use. KMS's automatic
+  key rotation keeps the key id and needs nothing from here; only moving to a *different*
+  key needs `--from-key` (repeatable), which only `wrap-keys` accepts.
+- **Credentials are AWS's usual chain,** so there is no secret setting of its own: the
+  `AWS_*` environment variables, a profile, web identity (EKS IAM roles for service
+  accounts), the container endpoint (ECS task roles, EKS Pod Identity) or the instance
+  role. The region comes from `SENTINEL_AWS_REGION`, a key ARN, `AWS_REGION` or the
+  profile. `SENTINEL_AWS_KMS_ENDPOINT` points at a VPC endpoint (HTTPS, HTTP only to
+  localhost); `AWS_CA_BUNDLE` names a private CA.
+- **The policy** the API and the worker need is `kms:Decrypt` on the key. `wrap-keys`
+  also needs `kms:Encrypt`, plus `kms:ReEncryptFrom` on the old key and `kms:ReEncryptTo`
+  on the new one when moving; `keygen --wrap` needs `kms:GenerateDataKeyWithoutPlaintext`.
+- **One key service at a time.** Setting both `SENTINEL_VAULT_ADDR` and
+  `SENTINEL_AWS_KMS_KEY_ID` stops startup, and a `vault:` entry under AWS KMS (or the
+  other way round) is named and refused. botocore is the optional `aws` extra
+  (`pip install 'script-sentinel[aws]'`); the image includes it.
+
 ### Render pages to see what loads at runtime
 
 Static parsing sees the HTML as served. The fixture shop's support page has three scripts
@@ -2566,7 +2641,7 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_WEBHOOK_MAX_ATTEMPTS` | `8` | Attempts before a delivery is marked failed |
 | `SENTINEL_WEBHOOK_RETRY_BASE_SECONDS` | `30` | First wait after a failed delivery; doubles per attempt (or the endpoint's `Retry-After`, if longer) |
 | `SENTINEL_WEBHOOK_RETRY_MAX_SECONDS` | `3600` | Longest wait between deliveries |
-| `SENTINEL_WEBHOOK_KEYS` | none | Keys that encrypt webhook URLs and secrets at rest: `ID=BASE64` entries (32 random bytes each, from `sentinel webhooks keygen`), comma- or newline-separated; the first encrypts, the rest only decrypt (rotation). An entry can be `ID=vault:v1:…` instead, a key wrapped by Vault Transit |
+| `SENTINEL_WEBHOOK_KEYS` | none | Keys that encrypt webhook URLs and secrets at rest: `ID=BASE64` entries (32 random bytes each, from `sentinel webhooks keygen`), comma- or newline-separated; the first encrypts, the rest only decrypt (rotation). An entry can be `ID=vault:v1:…` or `ID=aws-kms:…` instead, a key wrapped by Vault Transit or AWS KMS |
 | `SENTINEL_WEBHOOK_KEYS_FILE` | none | A file with the same entries, one per line (a Docker or Kubernetes secret); not together with `SENTINEL_WEBHOOK_KEYS` |
 | `SENTINEL_VAULT_ADDR` | none | Vault or OpenBao whose Transit engine unwraps keyring entries `ID=vault:v1:…` at startup; HTTPS (HTTP only for localhost) |
 | `SENTINEL_VAULT_TRANSIT_KEY` | none | The Transit key that wraps the keyring's keys; required with `SENTINEL_VAULT_ADDR` |
@@ -2583,6 +2658,10 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_VAULT_NAMESPACE` | none | Vault Enterprise or HCP namespace (`X-Vault-Namespace`) |
 | `SENTINEL_VAULT_CA_CERT` | none | A PEM CA bundle to verify Vault's certificate with |
 | `SENTINEL_VAULT_TIMEOUT_SECONDS` | `5` | Deadline for one Vault request |
+| `SENTINEL_AWS_KMS_KEY_ID` | none | An AWS KMS key (id, ARN, `alias/…`) that unwraps keyring entries `ID=aws-kms:…` at startup, instead of Vault; credentials come from the usual AWS chain |
+| `SENTINEL_AWS_REGION` | none | The key's region (default: a key ARN's, then `AWS_REGION` or the profile's) |
+| `SENTINEL_AWS_KMS_ENDPOINT` | none | Another KMS endpoint, such as a VPC endpoint; HTTPS (HTTP only for localhost) |
+| `SENTINEL_AWS_KMS_TIMEOUT_SECONDS` | `5` | Connect and read deadline for one KMS request (retried up to 3 times) |
 | `SENTINEL_RENDERER` | `off` | `off` or `playwright`: how sites with `render_pages` load their pages in a browser. Off, they keep the static inventory and the snapshot says rendering was unavailable |
 | `SENTINEL_RENDER_TIMEOUT_SECONDS` | `20` | Deadline for a rendered page's load event |
 | `SENTINEL_RENDER_SETTLE_SECONDS` | `2` | After the load event, how long to wait at most for the network to go quiet |
@@ -2713,7 +2792,9 @@ src/script_sentinel/
                     rendering, the dispatcher (claims, leases, retries), reseal
   sealing.py        the keyring and AES-256-GCM sealing of credentials at rest
   kms.py            the keyring's keys wrapped by Vault Transit: unwrap at startup, wrap,
-                    rewrap, wrapped data keys
+                    rewrap, wrapped data keys; the key service interface
+  aws_kms.py        the same with AWS KMS: entries bound to their id, pinned unwraps,
+                    re-encryption from a previous key
   worker.py         the worker loop: due scans, due deliveries, full limit buckets
   render.py         the renderer interface, the Playwright renderer (isolated-world
                     recorder, CDP initiators, the bodies it received), the fake, and
@@ -2775,8 +2856,8 @@ knowing before you rely on it:
   export catch edits after the fact, but someone who can rewrite the database and every
   stored export can rewrite history. Webhook URLs and secrets are encrypted only when
   `SENTINEL_WEBHOOK_KEYS` is set, and a host that holds the keyring can still read them.
-  With the keyring wrapped by Vault Transit, the running API and worker hold the keys in
-  memory, and a token allowed to `decrypt` with the Transit key unwraps them.
+  With the keyring wrapped by Vault Transit or AWS KMS, the running API and worker hold
+  the keys in memory, and a token or role allowed to decrypt with the key unwraps them.
 - **Keys are bearer tokens.** A leaked key works until it expires or is revoked, within its
   role and sites. The failed-attempt throttle and the CSP rate limit are per API process
   unless `SENTINEL_LIMIT_STORE=database`, and even shared, each replica may allow one extra
@@ -2796,8 +2877,8 @@ knowing before you rely on it:
 
 - **More vantage points for the cloaking check:** render from more than one network
   location (a probe that only renders and reports bodies), at varied times.
-- **Cloud KMS for the wrapped keyring:** AWS KMS or Google Cloud KMS behind the same unwrap
-  step, for deployments without Vault.
+- **Google Cloud KMS for the wrapped keyring:** behind the same key service interface as
+  Vault Transit and AWS KMS, for deployments on Google Cloud.
 - **Longer sign-ins on the triage page:** a sign-in lasts as long as the provider's
   token. A server-side session that holds the refresh token would save people signing in
   again every hour.

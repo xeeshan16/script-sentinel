@@ -47,6 +47,11 @@ x-sentinel: &sentinel
     SENTINEL_VAULT_TRANSIT_MOUNT: ${SENTINEL_VAULT_TRANSIT_MOUNT:-transit}
     SENTINEL_VAULT_TRANSIT_KEY: ${SENTINEL_VAULT_TRANSIT_KEY:-}
     SENTINEL_VAULT_NAMESPACE: ${SENTINEL_VAULT_NAMESPACE:-}
+    # Or AWS KMS (ID=aws-kms:… entries). Credentials come from the AWS chain inside the
+    # container (an instance or task role, or AWS_* variables you add).
+    SENTINEL_AWS_KMS_KEY_ID: ${SENTINEL_AWS_KMS_KEY_ID:-}
+    SENTINEL_AWS_REGION: ${SENTINEL_AWS_REGION:-}
+    SENTINEL_AWS_KMS_ENDPOINT: ${SENTINEL_AWS_KMS_ENDPOINT:-}
     # Lets people sign in with tokens from an OpenID Connect issuer, next to API keys.
     SENTINEL_OIDC_ISSUER: ${SENTINEL_OIDC_ISSUER:-}
     SENTINEL_OIDC_AUDIENCE: ${SENTINEL_OIDC_AUDIENCE:-}

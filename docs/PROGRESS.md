@@ -2105,3 +2105,71 @@ once in the app), so they asked Vault twice.
   use the Vault agent and `SENTINEL_VAULT_TOKEN_FILE`.
 - Cloud KMS (AWS, Google) is still the "What I'd do next" item.
 
+
+## Maintenance (2026-12-31): the webhook keyring wrapped by AWS KMS
+
+Waiting for flag-janitor's repository, so another maintenance day. decision-gate had
+yesterday; today went to script-sentinel. I took the AWS half of "Cloud KMS for the wrapped
+keyring" from "What I'd do next". Google Cloud KMS stays on the list.
+
+**The gap.** On AWS without Vault, the keyring could only sit in the environment or a
+mounted file, where the deployment config plus a database backup open every webhook
+credential.
+
+**What shipped**
+
+- `SENTINEL_AWS_KMS_KEY_ID` (a key id, ARN or alias), `SENTINEL_AWS_REGION` (or from a key
+  ARN, `AWS_REGION`, the profile), `SENTINEL_AWS_KMS_ENDPOINT` (VPC endpoint or emulator;
+  HTTPS, HTTP only to localhost) and `SENTINEL_AWS_KMS_TIMEOUT_SECONDS`. Entries are
+  `ID=aws-kms:<base64>`, unwrapped once at startup like Transit entries.
+- Every wrap carries the encryption context `{"service": "script-sentinel",
+  "keyring_entry": "<id>"}`, so an entry swapped or pasted under another id fails at
+  startup, and CloudTrail records which entry each `Decrypt` was for. (Transit entries
+  aren't bound to their id; that's unchanged.)
+- Every unwrap names `KeyId`, so an entry under any other key is refused. Moving to a
+  different key is `wrap-keys --from-key <old key>` (repeatable, AWS only): the old
+  entries are opened under the old key and re-encrypted with `ReEncrypt`, which never
+  returns the plaintext. KMS's own rotation keeps the key id and needs nothing.
+- Credentials come from botocore's chain (environment, profile, web identity, container
+  endpoint, instance role), so there's no secret setting of its own. botocore is the new
+  optional `aws` extra, and the image installs it.
+- `kms.KeyService`: Vault Transit and AWS KMS behind one interface (`owns`, `unwrap`,
+  `wrap_entry`, `new_entry`, `rewrap_entry`, `status`). `keygen --wrap`, `wrap-keys` and
+  `keyring --check` use it, and `Settings.key_service()` picks one. Configuring both stops
+  startup (exit 2), and a `vault:` entry under AWS KMS (or the other way round) is named
+  and refused before any request. The keyring and wrap-keys JSON gain `key_service` and
+  `key`; the Vault fields (`transit_key`, `latest_version`) are unchanged.
+- Refusals read on one line and name the entry, the operation and the key, plus a hint
+  when the cause is a wrong id or key. Missing credentials say so rather than guessing.
+- New dev dependencies: botocore, moto, Flask and flask-cors (moto's server mode).
+- README section with real output, settings rows, Compose pass-through, threat model rows
+  and hardening advice.
+
+**Tests**
+
+- `tests/test_aws_kms.py` (39 cases) against moto's KMS server on loopback, through
+  botocore's real signing, retries and error parsing: the ciphertext format, the region
+  rules, settings that can't work together, wrap and unwrap (KMS itself opens the result
+  under the entry's context), data keys generated wrapped, an entry under another id or
+  another key refused, `--from-key` and `ReEncrypt`, values that aren't keys, an
+  unreachable endpoint, missing credentials, one-line refusals with every previous key
+  tried, the keyring through the settings and the API, and the CLI (`keygen --wrap`,
+  `keyring`, `wrap-keys`, a move to a new key, `--from-key` with Vault, and no secret key
+  in any error). `tests/test_kms.py` gained a test of Transit's side of the interface.
+- A new CI smoke step runs moto's KMS and IAM with signatures and IAM policies enforced:
+  wraps a plain keyring, reseals onto a KMS-generated key, moves to a second KMS key with
+  `--from-key`, then runs `worker --once` and `serve` as a user that may only
+  `kms:Decrypt` and reads a webhook's URL. That user can't generate keys, and a wrong
+  secret key stops startup without being echoed. I ran the step locally before pushing.
+- Locally (SQLite + PostgreSQL 16, no Vault): 1,764 passed, 29 skipped (browser and Vault
+  tests), 98% coverage (`aws_kms.py` 99%). ruff, format, strict mypy and build are clean.
+
+**Known limitations**
+
+- Only tested against moto, not real KMS. Real KMS reports a wrong key as
+  `IncorrectKeyException` where moto says `AccessDeniedException`; both get the same hint.
+  moto checks IAM actions but not the resource, so the CI user is decrypt-only on every key.
+- No migration between key services: a keyring wrapped by Vault can't be moved to AWS KMS
+  with one command (unwrap with Vault into a plain keyring by hand, or start new keys with
+  `keygen --wrap` and `reseal`).
+- Google Cloud KMS is still the "What I'd do next" item.
