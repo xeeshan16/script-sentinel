@@ -631,6 +631,102 @@ jobs:
           vault -X DELETE "$VAULT/v1/sys/auth/smoke-approle"
           vault -X DELETE "$VAULT/v1/sys/mounts/smoke-transit"
 
+      - name: Smoke test a webhook keyring wrapped by AWS KMS
+        env:
+          SENTINEL_DATABASE_URL: ${{ env.SENTINEL_TEST_DATABASE_URL }}
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          # moto's KMS and IAM on loopback. Once the setup below is done, every request must
+          # be signed by a known IAM user and is checked against that user's policy.
+          .venv/bin/moto_server -p 5055 > moto.log 2>&1 &
+          moto=$!
+          trap 'kill "$moto" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do curl -s localhost:5055 >/dev/null && break; sleep 1; done
+          .venv/bin/python - > aws.env <<'PY'
+          import json
+
+          import botocore.session
+
+          def client(service):
+              return botocore.session.get_session().create_client(
+                  service, region_name="eu-west-1", endpoint_url="http://127.0.0.1:5055",
+                  aws_access_key_id="setup", aws_secret_access_key="setup")
+
+          kms, iam = client("kms"), client("iam")
+          old = kms.create_key()["KeyMetadata"]
+          kms.create_alias(AliasName="alias/smoke-old", TargetKeyId=old["KeyId"])
+          new = kms.create_key()["KeyMetadata"]
+
+          def user(name, actions, resource):
+              iam.create_user(UserName=name)
+              statement = {"Effect": "Allow", "Action": actions, "Resource": resource}
+              policy = {"Version": "2012-10-17", "Statement": [statement]}
+              iam.put_user_policy(UserName=name, PolicyName="kms", PolicyDocument=json.dumps(policy))
+              return iam.create_access_key(UserName=name)["AccessKey"]
+
+          admin = user("smoke-admin", ["kms:*"], "*")
+          # (moto checks the action, not the key, so the resource is "*".)
+          app = user("smoke-app", ["kms:Decrypt"], "*")
+          print(f"NEW_KEY={new['Arn']}")
+          print(f"ADMIN_ID={admin['AccessKeyId']} ADMIN_SECRET={admin['SecretAccessKey']}")
+          print(f"APP_ID={app['AccessKeyId']} APP_SECRET={app['SecretAccessKey']}")
+          PY
+          curl -sf -X POST localhost:5055/moto-api/reset-auth \
+            -H 'content-type: application/json' --data-binary 0 > /dev/null
+          . ./aws.env
+          as_admin() { AWS_ACCESS_KEY_ID="$ADMIN_ID" AWS_SECRET_ACCESS_KEY="$ADMIN_SECRET" "$@"; }
+          .venv/bin/sentinel db downgrade base
+          .venv/bin/sentinel db upgrade
+          SENTINEL_WEBHOOK_KEYS="$(.venv/bin/sentinel webhooks keygen --key-id plain)"
+          export SENTINEL_WEBHOOK_KEYS
+          .venv/bin/sentinel webhooks add ops http://127.0.0.1:9100/hooks --json > /dev/null
+          export SENTINEL_AWS_KMS_KEY_ID=alias/smoke-old SENTINEL_AWS_REGION=eu-west-1 \
+            SENTINEL_AWS_KMS_ENDPOINT=http://127.0.0.1:5055
+          set +e
+          as_admin .venv/bin/sentinel webhooks keyring --check
+          test $? -eq 8
+          set -e
+          # Wrap the plain key, then add a KMS-generated one first and reseal onto it.
+          SENTINEL_WEBHOOK_KEYS="$(as_admin .venv/bin/sentinel webhooks wrap-keys)"
+          grep -q '^plain=aws-kms:' <<< "$SENTINEL_WEBHOOK_KEYS"
+          SENTINEL_WEBHOOK_KEYS="$(as_admin .venv/bin/sentinel webhooks keygen --wrap --key-id ak1),$SENTINEL_WEBHOOK_KEYS"
+          as_admin .venv/bin/sentinel webhooks keyring --check --json \
+            | jq -e '.key_service == "aws-kms" and all(.keys[]; .stored == "aws kms" and .current)'
+          as_admin .venv/bin/sentinel webhooks reseal --json | jq -e '.primary == "ak1" and .counts.rewrapped == 2'
+          # Move to a new KMS key: the old entries don't open under it until re-encrypted.
+          export SENTINEL_AWS_KMS_KEY_ID="$NEW_KEY"
+          set +e
+          as_admin .venv/bin/sentinel webhooks keyring 2> err.txt
+          test $? -eq 2
+          set -e
+          grep -q 'wrap-keys --from-key' err.txt
+          SENTINEL_WEBHOOK_KEYS="$(as_admin .venv/bin/sentinel webhooks wrap-keys --from-key alias/smoke-old)"
+          export SENTINEL_WEBHOOK_KEYS
+          as_admin .venv/bin/sentinel webhooks keyring --check
+          # The API and the worker run as a user that may only decrypt.
+          export AWS_ACCESS_KEY_ID="$APP_ID" AWS_SECRET_ACCESS_KEY="$APP_SECRET"
+          .venv/bin/sentinel worker --once
+          auth="authorization: Bearer $(.venv/bin/sentinel keys create smoke-kms --role admin --token-only)"
+          .venv/bin/sentinel serve --port 8083 &
+          server=$!
+          trap 'kill "$server" "$moto" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do curl -sf localhost:8083/readyz >/dev/null && break; sleep 1; done
+          curl -H "$auth" -sf localhost:8083/v1/webhooks \
+            | jq -e '.webhooks[0].credentials_error == null
+                     and .webhooks[0].url == "http://127.0.0.1:9100/hooks"'
+          kill "$server"
+          # That user can't make keys, and a wrong secret stops startup without being echoed.
+          set +e
+          .venv/bin/sentinel webhooks keygen --wrap 2> err.txt
+          test $? -eq 2
+          grep -q 'KMS refused to generate a data key' err.txt
+          AWS_SECRET_ACCESS_KEY=wrong-secret-key .venv/bin/sentinel worker --once 2> err.txt
+          test $? -eq 2
+          set -e
+          grep -q "KMS refused to decrypt with $NEW_KEY" err.txt
+          if grep -q wrong-secret-key err.txt; then exit 1; fi
+          rm -f aws.env err.txt moto.log
+
       - name: Smoke test rendering against the fixture site
         env:
           SENTINEL_DATABASE_URL: ${{ env.SENTINEL_TEST_DATABASE_URL }}
