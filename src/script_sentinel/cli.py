@@ -89,7 +89,7 @@ from script_sentinel.diff import render as render_diff
 from script_sentinel.fetch import PageFetcher
 from script_sentinel.headers import describe as describe_headers
 from script_sentinel.ingest import ConsumeStats, ReportConsumer, Subscriber
-from script_sentinel.kms import VaultTransit
+from script_sentinel.kms import KeyService
 from script_sentinel.sealing import Keyring, KeyringError
 from script_sentinel.worker import TickStats, build_worker
 
@@ -2833,8 +2833,9 @@ def webhooks_keygen(
         bool,
         typer.Option(
             "--wrap",
-            help="Have Vault Transit generate the key and print it wrapped (ID=vault:v1:…); "
-            "the plain key never reaches this machine. Needs SENTINEL_VAULT_*.",
+            help="Have the key service generate the key and print it wrapped "
+            "(ID=vault:v1:… with Vault Transit, ID=aws-kms:… with AWS KMS); the plain key "
+            "never reaches this machine. Needs SENTINEL_VAULT_* or SENTINEL_AWS_KMS_KEY_ID.",
         ),
     ] = False,
 ) -> None:
@@ -2851,32 +2852,35 @@ def webhooks_keygen(
         if not wrap:
             typer.echo(f"{kid}={sealing.generate_key()}")
             return
-        with _require_transit() as transit:
-            typer.echo(f"{kid}={transit.new_data_key()}")
+        with _require_key_service() as service:
+            typer.echo(f"{kid}={service.new_entry(kid)}")
     except KeyringError as exc:
         typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from None
 
 
-def _require_transit(settings: Settings | None = None) -> VaultTransit:
-    """The configured Transit client; raises KeyringError without one."""
-    transit = (settings or Settings()).vault_transit()
-    if transit is None:
+def _require_key_service(settings: Settings | None = None) -> KeyService:
+    """The configured key service; raises KeyringError without one."""
+    service = (settings or Settings()).key_service()
+    if service is None:
         raise KeyringError(
-            "this needs Vault Transit: set SENTINEL_VAULT_ADDR, SENTINEL_VAULT_TRANSIT_KEY and "
-            "SENTINEL_VAULT_TOKEN (or SENTINEL_VAULT_TOKEN_FILE, or a login with "
-            "SENTINEL_VAULT_AUTH_METHOD)"
+            "this needs a key service: Vault Transit (SENTINEL_VAULT_ADDR, "
+            "SENTINEL_VAULT_TRANSIT_KEY and SENTINEL_VAULT_TOKEN, SENTINEL_VAULT_TOKEN_FILE or "
+            "a login with SENTINEL_VAULT_AUTH_METHOD) or AWS KMS (SENTINEL_AWS_KMS_KEY_ID)"
         )
-    return transit
+    return service
 
 
 def _stored_as(value: str | None) -> str:
+    from script_sentinel.aws_kms import is_aws_ciphertext
     from script_sentinel.kms import wrapped_version
 
     if value is None:
         return "plaintext"
     version = wrapped_version(value)
-    return f"vault v{version}" if version is not None else "wrapped"
+    if version is not None:
+        return f"vault v{version}"
+    return "aws kms" if is_aws_ciphertext(value) else "wrapped"
 
 
 @webhooks_app.command("keyring")
@@ -2894,21 +2898,21 @@ def webhooks_keyring(
     """Show the webhook keyring: each key's id, its role and how it is stored.
 
     Opens the keyring the way the API and the worker do (unwrapping wrapped entries with
-    Vault Transit), so a key that doesn't unwrap fails here (exit 2). With Vault
-    configured, also reads the Transit key's latest version, to spot entries to re-wrap
-    with `sentinel webhooks wrap-keys`. Keys are never printed.
+    Vault Transit or AWS KMS), so a key that doesn't unwrap fails here (exit 2). With
+    Vault configured, also reads the Transit key's latest version, to spot entries to
+    re-wrap with `sentinel webhooks wrap-keys`. Keys are never printed.
     """
     settings = Settings()
     try:
         # One client for both steps, so a login (AppRole, Kubernetes) happens once.
-        transit = settings.vault_transit()
-        with transit if transit is not None else contextlib.nullcontext():
-            keyring = settings.webhook_keyring(transit=transit)
+        service = settings.key_service()
+        with service if service is not None else contextlib.nullcontext():
+            keyring = settings.webhook_keyring(key_service=service)
             if keyring is None:
                 raise KeyringError(
                     "no keyring is configured (SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE)"
                 )
-            latest = transit.latest_version() if transit is not None else None
+            status = service.status() if service is not None else None
     except KeyringError as exc:
         typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from None
@@ -2917,34 +2921,37 @@ def webhooks_keyring(
     rows = []
     for kid in keyring.ids:
         value = keyring.wrapped_value(kid)
-        version = wrapped_version(value) if value is not None else None
         rows.append(
             {
                 "id": kid,
                 "role": "seals" if kid == keyring.primary else "opens",
                 "stored": _stored_as(value),
-                "wrapped_version": version,
-                "current": version is not None and (latest is None or version >= latest),
+                "wrapped_version": wrapped_version(value) if value is not None else None,
+                "current": value is not None and status is not None and status.current(kid, value),
             }
         )
     if as_json:
         typer.echo(
             json.dumps(
                 {
-                    "transit_key": transit.label if transit is not None else None,
-                    "latest_version": latest,
+                    "key_service": status.service if status else None,
+                    "key": status.key if status else None,
+                    "transit_key": status.key
+                    if status and status.service == "vault-transit"
+                    else None,
+                    "latest_version": status.latest_version if status else None,
                     "keys": rows,
                 },
                 indent=2,
             )
         )
     else:
-        if transit is not None:
-            typer.echo(f"transit key {transit.label}, latest version v{latest}")
+        if status is not None:
+            typer.echo(status.summary)
         for row in rows:
             note = "" if row["current"] else "  (re-wrap: sentinel webhooks wrap-keys)"
             if row["stored"] == "plaintext":
-                note = "  (wrap it: sentinel webhooks wrap-keys)" if transit else ""
+                note = "  (wrap it: sentinel webhooks wrap-keys)" if service else ""
             typer.echo(f"{row['id']:<20} {row['role']:<6} {row['stored']}{note}")
     if check and not all(row["current"] for row in rows):
         raise typer.Exit(code=EXIT_NOT_SEALED)
@@ -2960,18 +2967,28 @@ def webhooks_wrap_keys(
             "if anything would.",
         ),
     ] = False,
+    from_key: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--from-key",
+            help="AWS KMS only: a previous KMS key whose entries may be opened, to "
+            "re-encrypt them under SENTINEL_AWS_KMS_KEY_ID (repeatable).",
+        ),
+    ] = None,
     as_json: JsonOutput = False,
 ) -> None:
-    """Print the keyring with every entry wrapped by the Transit key's latest version.
+    """Print the keyring with every entry wrapped the way new entries would be.
 
-    Plain entries are encrypted with Vault Transit; entries wrapped under an older version
-    of the Transit key (after `vault write -f transit/keys/<name>/rotate`) are re-wrapped,
-    which Vault does without returning the key; current ones are kept. The keys themselves
-    don't change, so nothing in the database needs resealing: put the output in
-    SENTINEL_WEBHOOK_KEYS (or its file), in the same order, and restart. What changed goes
-    to stderr.
+    Plain entries are encrypted with the key service. With Vault Transit, entries wrapped
+    under an older version of the Transit key (after `vault write -f
+    transit/keys/<name>/rotate`) are re-wrapped. With AWS KMS, entries under a previous
+    key given with --from-key are re-encrypted under SENTINEL_AWS_KMS_KEY_ID (KMS's own
+    rotation keeps the key, so it needs nothing). Both do it without returning the key;
+    current entries are kept. The keys themselves don't change, so nothing in the database
+    needs resealing: put the output in SENTINEL_WEBHOOK_KEYS (or its file), in the same
+    order, and restart. What changed goes to stderr.
     """
-    from script_sentinel.kms import wrapped_version
+    from script_sentinel.aws_kms import AwsKms
     from script_sentinel.sealing import parse_entries
 
     settings = Settings()
@@ -2982,20 +2999,27 @@ def webhooks_wrap_keys(
                 "no keyring to wrap: set SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE "
                 "(or start one with `sentinel webhooks keygen --wrap`)"
             )
-        with _require_transit(settings) as transit:
-            # Every entry must open first: a wrapped one from another Transit key, or a
-            # corrupt one, stops here instead of being passed on.
-            keyring = Keyring.parse(text, transit.unwrap)
-            latest = transit.latest_version()
+        with _require_key_service(settings) as service:
+            if from_key:
+                if not isinstance(service, AwsKms):
+                    raise KeyringError(
+                        f"--from-key is for AWS KMS; {service.name} re-wraps after a rotation "
+                        "without it"
+                    )
+                service.accept_previous(tuple(from_key))
+            # Every entry must open first: a wrapped one from another key, or a corrupt
+            # one, stops here instead of being passed on.
+            keyring = settings.webhook_keyring(key_service=service)
+            assert keyring is not None
+            status = service.status()
             keys = dict(keyring.keys)
             changes = []
             for kid, value in parse_entries(text):
                 before = keyring.wrapped_value(kid)
-                version = wrapped_version(before) if before is not None else None
                 if before is None:
-                    after, action = transit.wrap(keys[kid]), "wrapped"
-                elif version is not None and version < latest:
-                    after, action = transit.rewrap(before), "rewrapped"
+                    after, action = service.wrap_entry(kid, keys[kid]), "wrapped"
+                elif not status.current(kid, before):
+                    after, action = service.rewrap_entry(kid, before), "rewrapped"
                 else:
                     after, action = value, "current"
                 changes.append((kid, _stored_as(before), _stored_as(after), action, after))
@@ -3006,8 +3030,10 @@ def webhooks_wrap_keys(
     changed = sum(1 for change in changes if change[3] != "current")
     if as_json:
         report: dict[str, object] = {
-            "transit_key": transit.label,
-            "latest_version": latest,
+            "key_service": status.service,
+            "key": status.key,
+            "transit_key": status.key if status.service == "vault-transit" else None,
+            "latest_version": status.latest_version,
             "changed": changed,
             "keys": [
                 {"id": kid, "before": before, "after": after_label, "action": action}
@@ -3021,7 +3047,12 @@ def webhooks_wrap_keys(
         out = sys.stdout if check else sys.stderr
         for kid, before, after_label, action, _ in changes:
             print(f"{kid:<20} {before:<9} -> {after_label:<9} {action}", file=out)
-        print(f"{changed} of {len(changes)} keys changed ({transit.label}, v{latest})", file=out)
+        where = (
+            status.key
+            if status.latest_version is None
+            else f"{status.key}, v{status.latest_version}"
+        )
+        print(f"{changed} of {len(changes)} keys changed ({where})", file=out)
         if not check:
             typer.echo(new_text)
     if check and changed:

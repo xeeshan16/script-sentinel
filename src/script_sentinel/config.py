@@ -12,9 +12,10 @@ from script_sentinel import __version__
 if TYPE_CHECKING:
     import httpx
 
+    from script_sentinel.aws_kms import AwsKms
     from script_sentinel.explain import Explainer
     from script_sentinel.fetch import FetchLimits
-    from script_sentinel.kms import VaultLogin, VaultTransit
+    from script_sentinel.kms import KeyService, VaultLogin, VaultTransit
     from script_sentinel.netguard import AddressGuard
     from script_sentinel.oidc import OidcConfig
     from script_sentinel.oidc_login import LoginConfig
@@ -422,6 +423,26 @@ class Settings(BaseSettings):
     vault_timeout_seconds: float = Field(
         default=5.0, gt=0, le=60, description="Deadline for one Vault request."
     )
+    aws_kms_key_id: str | None = Field(
+        default=None,
+        description="An AWS KMS key (id, ARN, `alias/…` or alias ARN) that wraps the webhook "
+        "keyring instead of Vault: entries `ID=aws-kms:…` are unwrapped there at startup, "
+        "each bound to its id. Credentials come from the usual AWS chain (environment, "
+        "profile, web identity, container or instance role). Not together with vault_addr.",
+    )
+    aws_region: str | None = Field(
+        default=None,
+        description="The KMS key's region (default: from a key ARN, then AWS_REGION or the "
+        "profile).",
+    )
+    aws_kms_endpoint: str | None = Field(
+        default=None,
+        description="A KMS endpoint other than the region's own (a VPC endpoint, or a local "
+        "emulator). HTTPS (HTTP only for localhost).",
+    )
+    aws_kms_timeout_seconds: float = Field(
+        default=5.0, gt=0, le=60, description="Connect and read deadline for one KMS request."
+    )
     block_private_addresses: bool = Field(
         default=False,
         description="Refuse to download scripts from, or deliver webhooks to, hosts that "
@@ -748,40 +769,94 @@ class Settings(BaseSettings):
             )
         return VaultLogin("kubernetes", role, jwt, mount)
 
+    def aws_kms(self, client: Any = None) -> AwsKms | None:
+        """The AWS KMS client that wraps the keyring, or None if it isn't configured.
+        Raises KeyringError when it is half-configured. Nothing is sent until the first
+        request; credentials are looked up then."""
+        from script_sentinel.aws_kms import AwsKms, AwsKmsConfig
+        from script_sentinel.sealing import KeyringError
+
+        # Empty strings count as unset (Compose passes ${VAR:-} through).
+        key_id = (self.aws_kms_key_id or "").strip()
+        region = (self.aws_region or "").strip()
+        endpoint = (self.aws_kms_endpoint or "").strip()
+        if not key_id:
+            if region or endpoint:
+                raise KeyringError(
+                    "SENTINEL_AWS_REGION and SENTINEL_AWS_KMS_ENDPOINT need SENTINEL_AWS_KMS_KEY_ID"
+                )
+            return None
+        config = AwsKmsConfig(
+            key_id=key_id,
+            region=region or None,
+            endpoint=endpoint or None,
+            timeout=self.aws_kms_timeout_seconds,
+        )
+        return AwsKms(config, client)
+
+    def key_service(self, transport: httpx.BaseTransport | None = None) -> KeyService | None:
+        """The key service that wraps the keyring (Vault Transit or AWS KMS), or None.
+        Raises KeyringError when one is half-configured, or both are."""
+        from script_sentinel.sealing import KeyringError
+
+        aws = self.aws_kms()
+        try:
+            vault = self.vault_transit(transport)
+        except KeyringError:
+            if aws is not None:
+                aws.close()
+            raise
+        if aws is not None and vault is not None:
+            aws.close()
+            vault.close()
+            raise KeyringError(
+                "both Vault Transit (SENTINEL_VAULT_ADDR) and AWS KMS (SENTINEL_AWS_KMS_KEY_ID) "
+                "are configured: the keyring is wrapped by one key service, so unset the other"
+            )
+        return aws if aws is not None else vault
+
     def webhook_keyring(
         self,
         transport: httpx.BaseTransport | None = None,
         *,
-        transit: VaultTransit | None = None,
+        key_service: KeyService | None = None,
     ) -> Keyring | None:
         """The keyring that seals webhook URLs and secrets, or None to store them as is.
-        Wrapped entries are unwrapped with Vault Transit here, once. Raises KeyringError
-        when the keys can't be read, parsed or unwrapped, so a misconfigured keyring fails
-        at startup. (Checked here rather than when the settings load, so an error never
-        echoes the keys.) A ``transit`` passed in is used, and left open, instead of a new
-        one: a caller with more Transit requests to make logs in once."""
+        Wrapped entries are unwrapped with the key service (Vault Transit or AWS KMS) here,
+        once. Raises KeyringError when the keys can't be read, parsed or unwrapped, so a
+        misconfigured keyring fails at startup. (Checked here rather than when the settings
+        load, so an error never echoes the keys.) A ``key_service`` passed in is used, and
+        left open, instead of a new one: a caller with more requests to make logs in once."""
         from script_sentinel.sealing import Keyring
 
         text = self.webhook_keys_text()
         if text is None:
             return None
-        if transit is not None:
-            return self._open_keyring(text, transit)
-        # Built even when nothing is wrapped, so a half-configured Vault fails here too.
-        transit = self.vault_transit(transport)
-        if transit is None:
+        if key_service is not None:
+            return self._open_keyring(text, key_service)
+        # Built even when nothing is wrapped, so a half-configured service fails here too.
+        service = self.key_service(transport)
+        if service is None:
             return Keyring.parse(text)  # raises if an entry is wrapped
-        with transit:
-            return self._open_keyring(text, transit)
+        with service:
+            return self._open_keyring(text, service)
 
     @staticmethod
-    def _open_keyring(text: str, transit: VaultTransit) -> Keyring:
+    def _open_keyring(text: str, service: KeyService) -> Keyring:
+        from script_sentinel.kms import KmsError
         from script_sentinel.sealing import Keyring, is_wrapped_entry, parse_entries
 
-        # Only a keyring with wrapped entries asks Vault (and logs in) at all.
-        if not any(is_wrapped_entry(value) for _, value in parse_entries(text)):
+        entries = parse_entries(text)
+        # Only a keyring with wrapped entries asks the service (and logs in) at all.
+        if not any(is_wrapped_entry(value) for _, value in entries):
             return Keyring.parse(text)
-        return Keyring.parse(text, transit.unwrap)
+        for kid, value in entries:
+            if is_wrapped_entry(value) and not service.owns(value):
+                raise KmsError(
+                    f"key {kid!r} is wrapped as {value.split(':', 1)[0]}:…, but the keyring's "
+                    f"key service is {service.name}"
+                )
+        return Keyring.parse(text, service.unwrap)
 
     def oidc_config(self) -> OidcConfig | None:
         """How to check people's tokens, or None to accept API keys only. Raises

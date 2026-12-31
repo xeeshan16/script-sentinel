@@ -24,7 +24,8 @@ process that can read both still can: this protects backups, replicas and read-o
 database access, not a compromised host.
 
 * **Wrapped entries.** An entry can hold its key wrapped by a key service instead
-  (``ID=vault:v1:…``, see :mod:`script_sentinel.kms`). Such a value has a ``:``, which
+  (``ID=vault:v1:…`` or ``ID=aws-kms:…``, see :mod:`script_sentinel.kms` and
+  :mod:`script_sentinel.aws_kms`). Such a value has a ``:``, which
   base64 never does; ``parse`` hands it to the ``unwrap`` it is given and keeps only the
   key that comes back, plus the wrapped text so the entry can be reported and re-wrapped.
 """
@@ -165,7 +166,7 @@ class Keyring:
                 raise KeyringError(
                     f"key {kid!r} is wrapped ({value.split(':', 1)[0]}:…), but no key service "
                     "is configured to unwrap it (set SENTINEL_VAULT_ADDR, "
-                    "SENTINEL_VAULT_TRANSIT_KEY and a Vault token)"
+                    "SENTINEL_VAULT_TRANSIT_KEY and a Vault token, or SENTINEL_AWS_KMS_KEY_ID)"
                 )
             keys.append((kid, unwrap(kid, value)))
             wrapped.append((kid, value))

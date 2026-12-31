@@ -48,11 +48,19 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.28",
     "opentelemetry-sdk>=1.28",
 ]
+aws = [
+    "botocore>=1.35",
+]
 
 [dependency-groups]
 dev = [
     "aiokafka>=0.12",
     "aiosqlite>=0.20",
+    "botocore>=1.35",
+    # A local AWS KMS (moto's server mode needs Flask) for the AWS KMS tests.
+    "flask>=3.0",
+    "flask-cors>=5.0",
+    "moto>=5.0",
     "mypy>=1.13",
     "opentelemetry-exporter-otlp-proto-http>=1.28",
     "opentelemetry-sdk>=1.28",
@@ -93,6 +101,11 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 # aiokafka ships no type information.
 module = ["aiokafka", "aiokafka.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Nor do botocore and moto (botocore-stubs exists, but the client is used dynamically).
+module = ["botocore", "botocore.*", "moto", "moto.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

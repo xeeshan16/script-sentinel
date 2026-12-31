@@ -149,6 +149,33 @@ def test_a_new_data_key_comes_back_wrapped_only(transit: Any) -> None:
     assert ("datakey/wrapped", "sentinel") in transit.calls
 
 
+def test_the_key_service_interface(transit: Any) -> None:
+    key = os.urandom(32)
+    with VaultTransit(_config(transit)) as client:
+        assert client.service == "vault-transit"
+        wrapped = client.wrap_entry("k1", key)
+        assert client.owns(wrapped)
+        assert not client.owns("aws-kms:AAAA")
+        assert client.stored_as(wrapped) == "vault v1"
+        assert client.stored_as("kms:x:y") == "wrapped"
+        assert len(client.unwrap("k2", client.new_entry("k2"))) == 32
+        status = client.status()
+        assert status.latest_version == 1
+        assert status.summary == f"transit key transit/sentinel at {transit.url}, latest version v1"
+        assert status.current("k1", wrapped)
+        transit.rotate("sentinel")
+        assert not client.status().current("k1", wrapped)
+        assert not status.current("k1", "kms:x:y")
+        rewrapped = client.rewrap_entry("k1", wrapped)
+        assert client.status().current("k1", rewrapped)
+    # Refusals name the entry they were for.
+    with VaultTransit(_config(transit, key="missing")) as client:
+        with pytest.raises(KmsError, match="key 'k1': Vault refused to encrypt"):
+            client.wrap_entry("k1", key)
+        with pytest.raises(KmsError, match="key 'k1': Vault refused to rewrap"):
+            client.rewrap_entry("k1", wrapped)
+
+
 def test_refusals_are_reported_without_the_token(transit: Any) -> None:
     client = VaultTransit(_config(transit, token="s.wrong-token"))
     with client, pytest.raises(KmsError, match="key 'k1': Vault refused to decrypt") as caught:
@@ -435,7 +462,7 @@ def test_cli_keygen_wrap(transit: Any) -> None:
         "webhooks", "keygen", "--wrap", env={"SENTINEL_VAULT_ADDR": "", "SENTINEL_VAULT_TOKEN": ""}
     )
     assert code == 2
-    assert "this needs Vault Transit" in err
+    assert "this needs a key service" in err
 
 
 def test_cli_wrap_keys_and_keyring_through_a_rotation(transit: Any) -> None:
@@ -507,6 +534,8 @@ def test_cli_keyring_without_vault() -> None:
     code, out, _ = _invoke("webhooks", "keyring", "--json", env=env)
     assert code == 0
     assert json.loads(out) == {
+        "key_service": None,
+        "key": None,
         "transit_key": None,
         "latest_version": None,
         "keys": [

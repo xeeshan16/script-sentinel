@@ -43,8 +43,9 @@ import base64
 import binascii
 import re
 import ssl
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -74,26 +75,70 @@ def wrapped_version(text: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def check_address(addr: str) -> str:
-    """``addr`` without a trailing slash, if the token may be sent to it: HTTPS, or HTTP to
-    this machine (a dev server)."""
+def check_address(addr: str, *, setting: str = "SENTINEL_VAULT_ADDR") -> str:
+    """``addr`` without a trailing slash, if credentials may be sent to it: HTTPS, or HTTP
+    to this machine (a dev server)."""
     try:
         parts = urlsplit(addr)
         host = parts.hostname
     except ValueError:
         host = None
     if not host or parts.scheme not in {"http", "https"}:
-        raise KeyringError(f"SENTINEL_VAULT_ADDR {addr!r} is not an http(s) URL")
+        raise KeyringError(f"{setting} {addr!r} is not an http(s) URL")
     if parts.scheme == "http" and host not in _LOCAL_HOSTS:
         raise KeyringError(
-            f"SENTINEL_VAULT_ADDR {addr!r} must use https (http only works for localhost): "
-            "the Vault token would cross the network in the clear"
+            f"{setting} {addr!r} must use https (http only works for localhost): "
+            "credentials would cross the network in the clear"
         )
     if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
-        raise KeyringError(
-            "SENTINEL_VAULT_ADDR must not contain credentials, a query or a fragment"
-        )
+        raise KeyringError(f"{setting} must not contain credentials, a query or a fragment")
     return addr.rstrip("/")
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceStatus:
+    """What `sentinel webhooks keyring` and `wrap-keys` report about the key service, once
+    the keyring has been opened with it."""
+
+    service: str
+    key: str
+    #: The header line of the text report.
+    summary: str
+    #: The Transit key's newest version; None for AWS KMS.
+    latest_version: int | None
+    #: ``current(id, wrapped value)``: whether an entry is wrapped the way new entries
+    #: would be (else ``wrap-keys`` re-wraps it).
+    current: Callable[[str, str], bool]
+
+
+class KeyService(Protocol):
+    """A key service that wraps keyring entries: Vault Transit or AWS KMS."""
+
+    service: str
+    name: str
+
+    @property
+    def label(self) -> str: ...
+
+    def owns(self, value: str) -> bool: ...
+
+    def unwrap(self, kid: str, wrapped: str) -> bytes: ...
+
+    def wrap_entry(self, kid: str, key: bytes) -> str: ...
+
+    def new_entry(self, kid: str) -> str: ...
+
+    def rewrap_entry(self, kid: str, wrapped: str) -> str: ...
+
+    def stored_as(self, wrapped: str) -> str: ...
+
+    def status(self) -> ServiceStatus: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> KeyService: ...
+
+    def __exit__(self, *_: object) -> None: ...
 
 
 AuthMethod = Literal["approle", "kubernetes"]
@@ -179,6 +224,9 @@ class TransitConfig:
 
 class VaultTransit:
     """Wraps and unwraps 32-byte data keys with one Transit key."""
+
+    service = "vault-transit"
+    name = "Vault Transit"
 
     def __init__(self, config: TransitConfig, transport: httpx.BaseTransport | None = None):
         self.config = config
@@ -274,6 +322,9 @@ class VaultTransit:
             raise KmsError(f"Vault's answer to {what} has no data")
         return data
 
+    def owns(self, value: str) -> bool:
+        return is_vault_ciphertext(value)
+
     def unwrap(self, kid: str, wrapped: str) -> bytes:
         """The data key behind keyring entry ``kid``."""
         if not is_vault_ciphertext(wrapped):
@@ -319,6 +370,44 @@ class VaultTransit:
         if not isinstance(version, int) or isinstance(version, bool) or version < 1:
             raise KmsError(f"Vault didn't say which version of {self.label} is the latest")
         return version
+
+    # The KeyService interface (Transit entries aren't bound to their id, so ``kid`` only
+    # names the entry in messages).
+
+    def wrap_entry(self, kid: str, key: bytes) -> str:
+        try:
+            return self.wrap(key)
+        except KmsError as exc:
+            raise KmsError(f"key {kid!r}: {exc}") from None
+
+    def new_entry(self, kid: str) -> str:
+        return self.new_data_key()
+
+    def rewrap_entry(self, kid: str, wrapped: str) -> str:
+        try:
+            return self.rewrap(wrapped)
+        except KmsError as exc:
+            raise KmsError(f"key {kid!r}: {exc}") from None
+
+    def stored_as(self, wrapped: str) -> str:
+        version = wrapped_version(wrapped)
+        return f"vault v{version}" if version is not None else "wrapped"
+
+    def status(self) -> ServiceStatus:
+        """Reads the Transit key's latest version: an entry under an older one is stale."""
+        latest = self.latest_version()
+
+        def current(_kid: str, wrapped: str) -> bool:
+            version = wrapped_version(wrapped)
+            return version is not None and version >= latest
+
+        return ServiceStatus(
+            service=self.service,
+            key=self.label,
+            summary=f"transit key {self.label}, latest version v{latest}",
+            latest_version=latest,
+            current=current,
+        )
 
 
 def _tls(ca_cert: str | None) -> ssl.SSLContext | bool:

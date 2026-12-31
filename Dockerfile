@@ -15,10 +15,10 @@ WORKDIR /app
 # Dependencies first, so a source change doesn't reinstall them.
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project --extra kafka --extra otel
+    uv sync --locked --no-dev --no-install-project --extra kafka --extra otel --extra aws
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable --extra kafka --extra otel
+    uv sync --locked --no-dev --no-editable --extra kafka --extra otel --extra aws
 
 FROM python:3.13-slim
 RUN useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin sentinel
