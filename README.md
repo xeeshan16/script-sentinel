@@ -129,7 +129,7 @@ alerted anyone (`warn`).
 | Explanations | `sentinel findings explain` (and `POST /v1/findings/{id}/explain`) puts a finding into a summary, specific observations and a next step. The built-in explainer is deterministic and offline; an optional LLM explainer calls any OpenAI-compatible chat endpoint with only the finding's stored evidence, as untrusted data, and must answer with a capped JSON object; if it fails, the built-in explanation comes back with the reason. Explanations are stored per finding and explainer, with the SHA-256 of what the explainer was given, and go into evidence exports. Advisory: severities and verdicts come from the rules | ✅ day 12 |
 | API keys | `Authorization: Bearer` keys issued with `sentinel keys create` (shown once; only a SHA-256 is stored, checked in constant time), with an optional expiry and revocation. Roles: `reader` reads everything except webhook URLs, `operator` also runs scans and schedules, triages findings and tests webhooks, `admin` also changes sites, pages, decisions, policies and webhooks. The audit trail's actor is the key's name. Keys can be limited to some sites (other sites answer `404`, cross-site endpoints `403`), and repeated failed attempts from one address are throttled with `429` (per process, or across replicas). The CSP collector, probes and `/metrics` stay open; a test walks every route to keep it that way, and the OpenAPI document declares the scheme | ✅ day 13 (site scopes, the throttle and shared limits: maintenance) |
 | Sign-in for people | With `SENTINEL_OIDC_ISSUER` set, the API also accepts JWTs from that OpenID Connect issuer, so the audit trail names the person (`oidc:alice@example.com`) and access ends when the provider says so. Groups map to roles, on every site or one (`operator@shop=shop-team`). Asymmetric signatures only, issuer, audience and expiry checked, keys found by discovery, cached and refetched on rotation at most once per 30 seconds. `sentinel oidc check` shows what a token would give. API keys keep working, also while the provider is down | ✅ maintenance |
-| Triage page | `/triage`: a browser page over the same API for the people who make the decisions. Pending scripts with what the heuristics say about each body and their open findings, approve (pinned or any version) or reject with a justification; findings worst first with the severity reasons, verdicts, new hosts and the token diff, acknowledged, resolved with a note, reopened or explained; the inventory; the evidence report with its checks, downloaded exactly as served. It signs in with an API key, a pasted token or (with an identity provider client) "Sign in with your provider": the authorization code flow with PKCE, exchanged by the service. It has no access of its own, shows who is signed in and offers only the actions their role allows (`GET /v1/whoami`). Script bodies are hostile, so the page builds no HTML from data and turns no locator into a link, under a strict CSP with trusted types | ✅ maintenance |
+| Triage page | `/triage`: a browser page over the same API for the people who make the decisions. Pending scripts with what the heuristics say about each body and their open findings, approve (pinned or any version) or reject with a justification; findings worst first with the severity reasons, verdicts, new hosts and the token diff, acknowledged, resolved with a note, reopened or explained; the inventory; the evidence report with its checks, downloaded exactly as served. It signs in with an API key, a pasted token or (with an identity provider client) "Sign in with your provider": the authorization code flow with PKCE, exchanged by the service. With `SENTINEL_TRIAGE_SESSION_HOURS` a sign-in is kept for hours: the refresh token stays on the server, sealed, the browser holds only an HttpOnly cookie, and the page renews its token before it expires and resumes in new tabs. It has no access of its own, shows who is signed in and offers only the actions their role allows (`GET /v1/whoami`). Script bodies are hostile, so the page builds no HTML from data and turns no locator into a link, under a strict CSP with trusted types | ✅ maintenance |
 | Observability | Prometheus metrics on the API (`/metrics`) and the worker (`--metrics-port`): requests by route template and status, latency, auth failures by reason, scans, scan duration, findings by kind and severity, cloaking checks by outcome, CSP reports by outcome, buffer and queue gauges, webhook attempts, worker ticks, shared-limit fallbacks. No label names a site, a URL or a key. OpenTelemetry traces (optional `otel` extra, OTLP or console): FastAPI's server spans continue an incoming `traceparent`, and scans, page fetches and renders, webhook deliveries and explanations get spans of their own; trace context is never sent to scanned sites or webhooks | ✅ day 13 |
 | Address guard | `SENTINEL_BLOCK_PRIVATE_ADDRESSES` refuses script downloads off a site's own origins, the headless browser's requests off them, and webhook deliveries, to private, loopback, link-local and other non-public addresses (IPv4 hidden in IPv6 included). Checked in the connection itself, so DNS rebinding can't get around it; webhook URLs are also checked when registered; CIDR exceptions with `SENTINEL_PRIVATE_ADDRESS_ALLOWLIST`; on by default in the Compose stack | ✅ day 14, renderer and registration checks in maintenance |
 | Deploy | A non-root Docker image for the API, worker and CLI, and a Compose stack: PostgreSQL, a one-shot migration, the API with a readiness health check and the worker, plus `kafka` (broker and consumer) and `tracing` (Jaeger) profiles. CI's end-to-end job builds it, issues keys, lets the worker baseline the fixture shop, compromises the vendor's tag, and checks the signed alert, the metrics and the traces | ✅ day 13 |
@@ -2220,7 +2220,8 @@ keeps `connect-src 'self'`, so the provider's token endpoint doesn't need CORS. 
 confidential client's secret (`SENTINEL_TRIAGE_OIDC_CLIENT_SECRET`, sent with HTTP Basic)
 never reaches the browser. And a wrong audience, a role map that gives the person nothing,
 or a token minted for another tab is reported at sign-in, not as a `401` on the first
-click. No cookie or session is created, and refresh tokens are dropped.
+click. The refresh token never reaches the browser: without sessions (below) it is
+dropped, and no cookie is set.
 
 A real run with the toy issuer (its `/authorize` asks who to be instead of a password) and
 the demo site. Bob is in `engineering` and `shop-team`, so the page offers him the findings
@@ -2256,8 +2257,93 @@ Setting it up with a real provider:
 - `sentinel_triage_sign_ins_total{outcome}` counts sign-ins: `ok`, `refused`, `rejected`,
   `nonce`, `no_role`, `malformed`, `throttled` and `unavailable`.
 
-Limits: a sign-in lasts as long as the token, often an hour, and then the person signs in
-again. It was tested against the toy issuer only, not against Keycloak, Entra or Okta.
+Limits: without sessions a sign-in lasts as long as the token, often an hour. It was tested
+against the toy issuer only, not against Keycloak, Entra or Okta.
+
+#### Keeping people signed in
+
+`SENTINEL_TRIAGE_SESSION_HOURS=8` keeps a sign-in for up to eight hours instead of one
+token's lifetime. The provider's refresh token is kept on the server, and the page trades a
+cookie for a fresh token before the current one runs out:
+
+- **The refresh token stays on the server**, sealed with the webhook keyring (AES-256-GCM,
+  bound to its row and field) in `triage_sessions`. Sessions need a keyring, so a copy of
+  the database alone renews nothing; the API refuses to start without one.
+- **The browser holds a random 256-bit handle** in a cookie that scripts can't read
+  (`HttpOnly`), sent only to `/triage/session` (`Path`), never on a request another site
+  starts (`SameSite=Strict`), and over HTTPS only (`Secure`, except on plain HTTP to
+  localhost). Only its SHA-256 is stored. `/v1` never reads the cookie: the page still
+  sends the token as a bearer.
+- **`POST /triage/session`** (JSON only) renews. While the last token handed out has more
+  than 90 seconds left, another tab gets that one. Otherwise the service refreshes at the
+  provider and keeps the refresh token it sends back if the provider rotates them. Renewals
+  of one session are serialised (a row lock on PostgreSQL, a lock in the process too). So
+  tabs and replicas renewing at the same moment never present one refresh token twice,
+  which strict providers take as theft and answer by revoking the grant.
+- **A renewal is checked like a sign-in.** The token is accepted as the API accepts tokens
+  and still gives a role under the current role map. It names the same person (`sub`), and
+  a renewed ID token that carries a nonce repeats the sign-in's. Anything else ends the
+  session, and so does a provider that no longer honours the grant (a revoked session, a
+  disabled account). A provider that can't be reached answers `503` and keeps the session.
+- **Sessions end** after `SENTINEL_TRIAGE_SESSION_HOURS`, or when no open page has renewed
+  them for `SENTINEL_TRIAGE_SESSION_IDLE_MINUTES` (default 60). An open page renews before
+  that. Signing out (`DELETE /triage/session`) deletes the session and revokes the refresh
+  token at the provider when it names a revocation endpoint (RFC 7009).
+- **The page** renews on its own, resumes in a new tab or after a reload without a trip to
+  the provider, and says so when a session has ended.
+
+A real run against the toy issuer, started with `--token-ttl 100` so a renewal has to go
+to the provider within seconds. The browser's half (PKCE and the provider's form) was done
+with `curl` as well:
+
+```console
+$ curl -s localhost:8080/triage/config | jq .sign_in.sessions
+true
+$ curl -si -c jar localhost:8080/triage/token -H "content-type: application/json" -d "{\"code\":\"$CODE\",...}"
+set-cookie: sentinel_triage_session=…; HttpOnly; Max-Age=28800; Path=/triage/session; SameSite=strict
+{
+  "actor": "oidc:alice@example.com",
+  "expires_at": "2027-01-02T10:10:18+00:00",
+  "session": {
+    "expires_at": "2027-01-02T18:08:38.415674+00:00",
+    "renew_at": "2027-01-02T10:09:18+00:00"
+  },
+  "token": "eyJhbGciOiJFUzI1…"
+}
+$ curl -s -b jar -X POST localhost:8080/triage/session -H "content-type: application/json" -d "{}"   # a second tab, right away
+{"same_token":true,"expires_at":"2027-01-02T10:10:18+00:00"}
+$ sqlite3 demo.db "select actor, refresh_token, token from triage_sessions"   # cut short
+oidc:alice@example.com|sealed:v1:k1:RcebbhRqN…|sealed:v1:k1:J0ctPFuDn…
+$ curl -s -b jar -X POST localhost:8080/triage/session -H "content-type: application/json" -d "{}"   # 12 s later: under 90 s left
+{"same_token":false,"expires_at":"2027-01-02T10:10:30+00:00"}
+$ curl -s localhost:8080/v1/whoami -H "authorization: Bearer $NEW_TOKEN"
+{"actor":"oidc:alice@example.com","kind":"person","roles":[{"role":"admin","site":null}],"expires_at":"2027-01-02T10:10:30Z"}
+$ curl -si -b jar -X DELETE localhost:8080/triage/session | head -1
+HTTP/1.1 204 No Content
+$ curl -s -b jar -X POST localhost:8080/triage/session -H "content-type: application/json" -d "{}"   # the same cookie, after signing out
+{"detail":"this browser's session is not known (it ended, or was started elsewhere)","ended":"unknown"}
+$ curl -s localhost:8080/metrics | grep ^sentinel_triage_sessions_total
+sentinel_triage_sessions_total{outcome="started"} 1.0
+sentinel_triage_sessions_total{outcome="reused"} 1.0
+sentinel_triage_sessions_total{outcome="renewed"} 1.0
+sentinel_triage_sessions_total{outcome="signed_out"} 1.0
+sentinel_triage_sessions_total{outcome="unknown"} 1.0
+```
+
+(The `same_token` lines are `jq` comparing the answer's token with the sign-in's.) An
+unknown handle counts against the address like a bad API key. With a real provider:
+
+- Some providers only issue refresh tokens for the `offline_access` scope (Auth0, Okta):
+  add it to `SENTINEL_TRIAGE_OIDC_SCOPES`. Without a refresh token the sign-in works as
+  before and nothing is kept (`sentinel_triage_sessions_total{outcome="no_refresh_token"}`).
+- Keep the provider's own session and refresh token lifetimes at least as long as
+  `SENTINEL_TRIAGE_SESSION_HOURS`; the shorter one wins.
+- Dropping a keyring key ends the sessions it sealed (`unreadable`): those people sign in
+  again. Sessions are short-lived, so there is nothing to reseal.
+
+Limits: a bearer already handed out stays valid until it expires, even after signing out,
+as with any token. Script running on the API's origin can't read the cookie, but can ask
+for a token while the page is open. Tested against the toy issuer only.
 
 ### The API
 
@@ -2515,7 +2601,9 @@ each tick, and `sentinel limits prune` does it by hand.
 | `GET` | `/metrics` | Prometheus metrics (unless `SENTINEL_METRICS_ENABLED=false`) |
 | `GET` | `/triage` | The triage page and its two assets (unless `SENTINEL_TRIAGE_UI_ENABLED=false`); it calls `/v1` with the key it is given |
 | `GET` | `/triage/config` | Whether and where the page can send people to sign in (`sign_in` is null without `SENTINEL_TRIAGE_OIDC_CLIENT_ID`) |
-| `POST` | `/triage/token` | Exchange the code the provider sent back (`code`, `code_verifier`, `redirect_uri`, `nonce`) for a checked token; JSON only, `no-store`, failures count against the address |
+| `POST` | `/triage/token` | Exchange the code the provider sent back (`code`, `code_verifier`, `redirect_uri`, `nonce`) for a checked token; JSON only, `no-store`, failures count against the address. With sessions it also sets the session cookie |
+| `POST` | `/triage/session` | With `SENTINEL_TRIAGE_SESSION_HOURS`: a current token for the session the cookie names (reused while fresh, or refreshed at the provider); JSON only, `no-store`; an ended session is a `401` (`403` without a role) and clears the cookie |
+| `DELETE` | `/triage/session` | Sign out: end the session and revoke its refresh token at the provider |
 | `GET` | `/v1/whoami` | The caller's actor, kind (`api_key`, `person`, `anonymous`), every role held per site, and when the key or token expires |
 | `POST` | `/v1/sites` | Register a site (`name`, `allowed_origins`, optional `scan_interval_hours`, `respect_robots`, `render_pages`) |
 | `GET` | `/v1/sites` | List sites with page counts |
@@ -2604,6 +2692,8 @@ through the API runs inside the request; scheduled scans run in `sentinel worker
 | `SENTINEL_TRIAGE_OIDC_SCOPES` | `openid email profile` | Scopes the page asks for; must include `openid`. Add what makes the provider include the role claim |
 | `SENTINEL_TRIAGE_OIDC_TOKEN` | `id_token` | Which token the page uses as its bearer: `id_token` (the client id must then be in `SENTINEL_OIDC_AUDIENCE`) or `access_token` |
 | `SENTINEL_TRIAGE_OIDC_REDIRECT_URL` | `/triage` on the request's address | The page's address as registered at the provider, for when a proxy changes the host or adds a prefix |
+| `SENTINEL_TRIAGE_SESSION_HOURS` | `0` (off) | Keep sign-ins for up to this many hours (at most 720): the refresh token is sealed on the server and the page renews. Needs the client id and a webhook keyring |
+| `SENTINEL_TRIAGE_SESSION_IDLE_MINUTES` | `60` | A session no open page has renewed for this long ends (5 to 1440) |
 | `SENTINEL_WORKER_METRICS_PORT` | none | Serve the worker's metrics on this port (`--metrics-port` overrides it; `--metrics-host` binds, default `127.0.0.1`) |
 | `SENTINEL_OTEL_EXPORTER` | `off` | `off`, `otlp` (OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://localhost:4318`) or `console`; needs the `otel` extra |
 | `SENTINEL_OTEL_SERVICE_NAME` | `script-sentinel` | `service.name` on traces; the worker appends `-worker` |
@@ -2807,7 +2897,10 @@ src/script_sentinel/
                     OpenAI-compatible LLM client, storage
   auth.py           API keys: issuing, revoking, checking, roles, site scopes
   oidc.py           people's tokens: checks, the issuer's keys, the role map, the actor
-  oidc_login.py     the triage page's sign-in: the provider's endpoints, the code exchange
+  oidc_login.py     the triage page's sign-in: the provider's endpoints, the code exchange,
+                    refreshing and revoking
+  triage_sessions.py kept sign-ins: sealed refresh tokens, renewals serialised per
+                    session, idle and maximum age, sign-out
   api/auth.py       the per-route role and site-scope checks, the throttle, the actor rule
   api/identity.py   GET /v1/whoami
   triage_ui/        the triage page: HTML, script and styles, served with a strict CSP
@@ -2879,9 +2972,9 @@ knowing before you rely on it:
   location (a probe that only renders and reports bodies), at varied times.
 - **Google Cloud KMS for the wrapped keyring:** behind the same key service interface as
   Vault Transit and AWS KMS, for deployments on Google Cloud.
-- **Longer sign-ins on the triage page:** a sign-in lasts as long as the provider's
-  token. A server-side session that holds the refresh token would save people signing in
-  again every hour.
+- **Back-channel logout for triage sessions:** a session ends when the provider stops
+  honouring its refresh token, at the next renewal. Accepting the provider's logout tokens
+  (OpenID Connect Back-Channel Logout) would end it at once.
 
 ## License
 

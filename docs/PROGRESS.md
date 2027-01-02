@@ -2173,3 +2173,79 @@ credential.
   with one command (unwrap with Vault into a plain keyring by hand, or start new keys with
   `keygen --wrap` and `reseal`).
 - Google Cloud KMS is still the "What I'd do next" item.
+
+## Maintenance (2027-01-02): keeping triage sign-ins past their token
+
+Taken from "What I'd do next": "Longer sign-ins on the triage page". The run also found a
+test that started failing with the new year.
+
+**The gaps**
+
+- A sign-in through the identity provider lasted as long as the provider's token, often an
+  hour. The page then signed people out, and every new tab or reload needed the provider
+  again. The refresh token the provider sent was dropped.
+- `test_export_takes_a_period` used `--since 2027-01-01` as "a start after now". From
+  today that is in the past, so the export succeeded, the test failed, and CI on main
+  would have turned red on its next run.
+
+**What shipped**
+
+- The test computes a date 30 days ahead instead.
+- `SENTINEL_TRIAGE_SESSION_HOURS` (off by default, at most 720) and
+  `SENTINEL_TRIAGE_SESSION_IDLE_MINUTES` (default 60). Sessions need the triage client id
+  and a webhook keyring; without one the API refuses to start, and `serve` says why
+  (exit 2).
+- `triage_sessions` (migration 0016): the SHA-256 of the browser's handle, the actor, the
+  hash of `sub`, the refresh token and the last token handed out (both sealed, bound to
+  the row and field), the hash of the sign-in's nonce, and the created, last-used and
+  end times. Ended and expired rows are pruned as new sessions start.
+- `POST /triage/token` now also starts a session when the provider gives a refresh token.
+  It sets an `HttpOnly`, `SameSite=Strict` cookie with `Path=/triage/session`, `Secure`
+  except on plain HTTP to localhost, and answers `session: {expires_at, renew_at}`.
+- `POST /triage/session` renews. It reuses the last token while that has more than 90 s
+  left; otherwise it refreshes at the provider and keeps a rotated refresh token. Renewals
+  of one session are serialised by a row lock and a process lock, so tabs or replicas
+  renewing together never present a refresh token twice. A renewal must still give a
+  role, name the same `sub` and repeat the sign-in's nonce if it has one. Otherwise the
+  session ends (`401`, or `403` for no role) and the cookie is cleared. A provider that
+  can't be reached is a `503` that keeps the session.
+- `DELETE /triage/session` deletes the session and revokes the refresh token at the
+  provider's `revocation_endpoint` (RFC 7009), best effort.
+- `LoginClient.refresh` and `LoginClient.revoke`. The code exchange and the refresh share
+  one grant path, with the same token checks and error wording.
+- The page renews before `renew_at` and retries while the provider is down, until the
+  token runs out. A new tab or a reload resumes the session without going to the
+  provider. Sign out ends the session, and the page says so when a session has ended.
+- `sentinel_triage_sessions_total{outcome}`: started, no_refresh_token, reused, renewed,
+  unavailable, signed_out, and each reason a session ends.
+- The example issuer now has the `refresh_token` grant with rotation and reuse detection
+  (a token used twice ends the grant, as strict providers do), `/revoke` and
+  `--token-ttl`.
+- README section with real output from the toy issuer, endpoint and settings rows, Compose
+  pass-through and a threat model row.
+
+**Tests**
+
+- `tests/test_triage_sessions.py` (31 tests, 52 cases across SQLite and PostgreSQL 16):
+  - Through the API against the example issuer: the cookie's attributes and path
+    (including behind a configured prefix), what is stored and sealed, reuse, a real
+    refresh with rotation, a grant revoked at the issuer, a missing or unknown cookie and
+    the throttle, JSON only, a provider that is down, another replica with a role map
+    that gives no role, a dropped keyring key, and sign-out with revocation at the issuer.
+  - Against a scripted provider: idle and maximum age, pruning, another `sub`, another
+    nonce, a provider that doesn't rotate, refusals, tabs renewing at once refreshing
+    once, and two stores on PostgreSQL renewing at once refreshing once. I checked that
+    both concurrency tests fail without the locks.
+  - The client's refresh and revocation requests.
+- `tests/test_triage_page.py`: in Chromium, sign in, fast-forward to the renewal, check
+  that the bearer changed and `document.cookie` is empty, open a second tab that starts
+  signed in, and sign out.
+- Locally (SQLite + PG 16, Chromium): 1,841 passed, 5 skipped (Vault and Kafka tests,
+  plus one SQLite-only skip), 99% coverage. ruff, format, strict mypy and build are clean.
+
+**Known limitations**
+
+- Tested against the toy issuer only, not Keycloak, Entra or Okta.
+- A bearer handed out before sign-out stays valid until it expires. A logout at the
+  provider ends the session only at its next renewal (back-channel logout is the new
+  "What I'd do next" item).
