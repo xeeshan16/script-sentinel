@@ -175,6 +175,7 @@ def test_the_page_learns_where_to_send_people(app: TestClient, issuer: Any) -> N
             "scope": "openid email profile",
             "redirect_uri": REDIRECT,
             "nonce": True,
+            "sessions": False,
         }
     }
 
@@ -212,7 +213,10 @@ def test_a_person_signs_in_and_the_token_works_on_the_api(app: TestClient, issue
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
     answer = response.json()
-    assert set(answer) == {"token", "token_type", "actor", "expires_at"}  # no refresh token
+    # No refresh token, and without sessions no cookie either.
+    assert set(answer) == {"token", "token_type", "actor", "expires_at", "session"}
+    assert answer["session"] is None
+    assert "set-cookie" not in response.headers
     assert (answer["actor"], answer["token_type"]) == ("oidc:alice@example.com", "Bearer")
     assert _sign_ins("ok") == before + 1
 

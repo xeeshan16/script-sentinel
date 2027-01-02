@@ -44,6 +44,9 @@
 * A **rate limit bucket** is one shared token bucket: a site's CSP report budget or a client
   address's failed API key attempts, when the API's replicas share their limits through the
   database (``SENTINEL_LIMIT_STORE=database``, see limitstore.py).
+* A **triage session** keeps a person signed in on the triage page past their token: the
+  provider's refresh token, sealed, under a handle the browser holds in a cookie
+  (``SENTINEL_TRIAGE_SESSION_HOURS``, see triage_sessions.py).
 * A **scan** is one pass over a site's pages. Each page it fetched gets a **page
   snapshot** (what happened and when), and each script found on that page gets a **script
   observation** with the attributes it had at that moment. Snapshots are kept even after a
@@ -956,6 +959,35 @@ class RateLimitBucket(Base):
     tokens: Mapped[float] = mapped_column(Double)
     updated: Mapped[float] = mapped_column(Double)
     full_at: Mapped[float] = mapped_column(Double)
+
+
+class TriageSession(Base):
+    """A sign-in on the triage page kept past its token (see triage_sessions.py).
+
+    The browser holds a random handle in an HttpOnly cookie; only its SHA-256 is stored.
+    ``refresh_token`` and ``token`` (the last bearer handed out, reused by other tabs
+    until it nears ``token_expires_at``) are always sealed with the keyring, bound to the
+    row. ``subject_sha256`` is the hash of the provider's ``sub``: a renewal that names
+    someone else ends the session. ``nonce_sha256`` is the hash of the sign-in's ID token
+    nonce, which a renewed ID token that carries one must repeat. A session ends at
+    ``expires_at``, or once nothing has renewed it for the idle time after
+    ``last_used_at``.
+    """
+
+    __tablename__ = "triage_sessions"
+    __table_args__ = (Index("ix_triage_sessions_expires_at", "expires_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    handle_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    actor: Mapped[str] = mapped_column(String(128))
+    subject_sha256: Mapped[str] = mapped_column(String(64))
+    refresh_token: Mapped[str] = mapped_column(Text)
+    token: Mapped[str] = mapped_column(Text)
+    token_expires_at: Mapped[datetime]
+    nonce_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    last_used_at: Mapped[datetime] = mapped_column(default=utcnow)
+    expires_at: Mapped[datetime]
 
 
 class OutboxEvent(Base):

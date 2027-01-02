@@ -30,12 +30,13 @@ from script_sentinel.fetch import PageFetcher
 from script_sentinel.ingest import BufferedSink, Publisher, QueueSink, ReportSink
 from script_sentinel.limitstore import SharedBuckets, SharedFailureThrottle, SharedRateLimiter
 from script_sentinel.metrics import INGEST, exposition
-from script_sentinel.oidc import TokenVerifier
+from script_sentinel.oidc import OidcConfigError, TokenVerifier
 from script_sentinel.oidc_login import LoginClient
 from script_sentinel.ratelimit import FailureThrottle, RateLimiter
 from script_sentinel.render import Renderer
 from script_sentinel.sealing import Keyring
 from script_sentinel.sites import ConflictError, NotFoundError, SiteError, ValidationError
+from script_sentinel.triage_sessions import SessionStore
 from script_sentinel.triage_ui import triage_ui_router
 
 _STATUS: dict[type[SiteError], int] = {
@@ -129,12 +130,22 @@ def create_app(
         if login_config is not None and oidc is not None
         else None
     )
+    session_config = settings.triage_session_config(login_config)
+    if session_config is not None and webhook_keyring is None:
+        raise OidcConfigError(
+            "SENTINEL_TRIAGE_SESSION_HOURS needs a keyring (SENTINEL_WEBHOOK_KEYS or "
+            "SENTINEL_WEBHOOK_KEYS_FILE): refresh tokens are only stored sealed"
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = make_engine(settings.database_url, pool_pre_ping=True)
         app.state.engine = engine
         app.state.sessionmaker = make_sessionmaker(engine)
+        if session_config is not None and triage_login is not None and webhook_keyring:
+            app.state.triage_sessions = SessionStore(
+                app.state.sessionmaker, webhook_keyring, triage_login, session_config
+            )
         if settings.limit_store == "database":
             share_limits(app, settings, SharedBuckets(app.state.sessionmaker))
         sink = make_sink(settings, app.state.sessionmaker, publisher=publisher)
@@ -181,6 +192,7 @@ def create_app(
     app.state.webhook_keyring = webhook_keyring
     app.state.oidc = oidc
     app.state.triage_login = triage_login
+    app.state.triage_sessions = None  # started with the database, in the lifespan
     app.state.csp_limiter = RateLimiter(settings.csp_reports_per_minute / 60, settings.csp_burst)
     app.state.auth_throttle = (
         FailureThrottle(

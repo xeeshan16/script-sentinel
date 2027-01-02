@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, SecretStr, model_validator
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from script_sentinel.schedule import RetryPolicy
     from script_sentinel.sealing import Keyring
     from script_sentinel.signing import Signer
+    from script_sentinel.triage_sessions import SessionConfig
     from script_sentinel.violations import IngestLimits
     from script_sentinel.webhooks import DeliveryPolicy
 
@@ -146,6 +148,25 @@ class Settings(BaseSettings):
         description="The triage page's address as registered at the provider (e.g. "
         "https://sentinel.example.com/triage). Default: /triage on the address the request "
         "came to, which is right unless a proxy changes the host or adds a path prefix.",
+    )
+    triage_session_hours: float = Field(
+        default=0,
+        ge=0,
+        le=720,
+        description="Keep people signed in on the triage page for up to this many hours "
+        "(0: off, a sign-in lasts as long as the provider's token). The provider's refresh "
+        "token is sealed with the webhook keyring and kept on the server; the browser holds "
+        "only an HttpOnly cookie naming the session, and the page trades it for a new token "
+        "before the current one expires. Needs SENTINEL_TRIAGE_OIDC_CLIENT_ID, a keyring "
+        "(SENTINEL_WEBHOOK_KEYS or SENTINEL_WEBHOOK_KEYS_FILE) and a provider that issues "
+        "refresh tokens (some only with the offline_access scope).",
+    )
+    triage_session_idle_minutes: float = Field(
+        default=60,
+        ge=5,
+        le=1440,
+        description="A session that no open page has renewed for this long ends, so a "
+        "browser left closed has to sign in again. An open page renews before this.",
     )
     auth_failure_max_clients: int = Field(
         default=10_000,
@@ -908,6 +929,24 @@ class Settings(BaseSettings):
         )
         config.check(oidc)
         return config
+
+    def triage_session_config(self, login: LoginConfig | None) -> SessionConfig | None:
+        """How long triage sign-ins are kept, or None when they aren't. Raises
+        OidcConfigError when sessions are asked for without a sign-in to keep."""
+        from script_sentinel.oidc import OidcConfigError
+        from script_sentinel.triage_sessions import SessionConfig
+
+        if not self.triage_session_hours:
+            return None
+        if login is None:
+            raise OidcConfigError(
+                "SENTINEL_TRIAGE_SESSION_HOURS needs SENTINEL_TRIAGE_OIDC_CLIENT_ID: a session "
+                "keeps a sign-in through the identity provider"
+            )
+        return SessionConfig(
+            max_age=timedelta(hours=self.triage_session_hours),
+            idle=timedelta(minutes=self.triage_session_idle_minutes),
+        )
 
     def fetch_limits(self) -> FetchLimits:
         from script_sentinel.fetch import FetchLimits

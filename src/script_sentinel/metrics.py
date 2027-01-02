@@ -61,6 +61,16 @@ TRIAGE_SIGN_INS = Counter(
     "reached).",
     ["outcome"],
 )
+TRIAGE_SESSIONS = Counter(
+    "sentinel_triage_sessions",
+    "Triage sessions (kept sign-ins) by event: started, no_refresh_token (the provider "
+    "gave none, so nothing was kept), renewed (a new token from the provider), reused "
+    "(another tab's still-fresh token), unavailable (the provider can't be reached; the "
+    "session is kept), signed_out, or why one ended: unknown, expired, idle, refused (the "
+    "provider no longer honours the grant), rejected, no_role, changed (another person), "
+    "nonce, unreadable (its keyring key is gone).",
+    ["outcome"],
+)
 LIMIT_STORE_ERRORS = Counter(
     "sentinel_limit_store_errors",
     "Rate limit checks that couldn't reach the shared store (SENTINEL_LIMIT_STORE=database) "

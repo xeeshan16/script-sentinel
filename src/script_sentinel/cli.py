@@ -208,7 +208,7 @@ def serve(
 
     settings = Settings()
     keyring = _webhook_keyring(settings)  # a bad keyring stops here, with a clean message
-    _oidc_config(settings)  # so does a half-configured identity provider
+    _triage_sign_in(settings, keyring)  # so does a half-configured identity provider
     provider = configure_tracing(settings)
     if settings.auth_mode == "off":
         typer.secho(
@@ -3810,6 +3810,26 @@ def _oidc_config(settings: Settings | None = None) -> oidc.OidcConfig | None:
     except oidc.OidcConfigError as exc:
         typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from None
+
+
+def _triage_sign_in(settings: Settings, keyring: Keyring | None) -> None:
+    """Check the identity provider, the triage page's sign-in and its sessions as the API
+    will; a configuration error exits 2 with the reason."""
+    config = _oidc_config(settings)
+    try:
+        login = settings.triage_login_config(config)
+        sessions = settings.triage_session_config(login)
+    except oidc.OidcConfigError as exc:
+        typer.secho(f"error: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from None
+    if sessions is not None and keyring is None:
+        typer.secho(
+            "error: SENTINEL_TRIAGE_SESSION_HOURS needs a keyring (SENTINEL_WEBHOOK_KEYS or "
+            "SENTINEL_WEBHOOK_KEYS_FILE): refresh tokens are only stored sealed",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
 
 @oidc_app.command("check")

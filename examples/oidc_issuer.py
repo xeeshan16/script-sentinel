@@ -13,8 +13,15 @@ For the triage page's sign-in it also runs the authorization code flow with PKCE
 ``GET /authorize`` shows a form that asks who to be (an email and groups) instead of a
 password, and sends the browser back with a code; ``POST /token`` with
 ``grant_type=authorization_code`` checks the code, the client, the redirect URL and the
-PKCE verifier, and answers with an ID token (audience: the client id, with the nonce) and
-an access token (audience: ``script-sentinel``). Any client id is accepted.
+PKCE verifier, and answers with an ID token (audience: the client id, with the nonce), an
+access token (audience: ``script-sentinel``) and a refresh token. Any client id is
+accepted.
+
+``grant_type=refresh_token`` renews them the way strict providers do: each refresh token
+works once and is replaced by a new one, and one used twice is taken as stolen and ends
+the whole grant. ``POST /revoke`` (RFC 7009) revokes a refresh token. ``--token-ttl``
+sets how long the tokens from these flows last (default 3600 seconds), to watch the
+triage page renew them.
 """
 
 from __future__ import annotations
@@ -56,9 +63,14 @@ PAGE = """<!doctype html><meta charset="utf-8"><title>Toy issuer</title>
 class Issuer:
     """The signing key and what the endpoints answer."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, token_ttl: int = 3600) -> None:
         self.url = url
+        self.token_ttl = token_ttl
         self._codes: dict[str, dict[str, Any]] = {}
+        # Live refresh tokens, and the used ones by grant (to spot one used twice).
+        self._refresh: dict[str, dict[str, Any]] = {}
+        self._used: dict[str, str] = {}
+        self._lock = threading.Lock()
         self.rotate()
 
     def rotate(self) -> str:
@@ -72,6 +84,8 @@ class Issuer:
             "jwks_uri": f"{self.url}/jwks",
             "authorization_endpoint": f"{self.url}/authorize",
             "token_endpoint": f"{self.url}/token",
+            "revocation_endpoint": f"{self.url}/revoke",
+            "grant_types_supported": ["authorization_code", "refresh_token"],
             "response_types_supported": ["code"],
             "code_challenge_methods_supported": ["S256"],
         }
@@ -129,19 +143,77 @@ class Issuer:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).rstrip(b"=")
         if challenge.decode() != found["code_challenge"]:
             return 400, {"error": "invalid_grant", "error_description": "PKCE check failed"}
-        email, groups = found["email"], found["groups"]
-        return 200, {
+        return 200, self._tokens(
+            {"client_id": found["client_id"], "email": found["email"], "groups": found["groups"]},
+            str(uuid.uuid4()),
+            nonce=found.get("nonce"),
+        )
+
+    def renew(
+        self, form: dict[str, list[str]], basic_client: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        """The token endpoint's answer to a refresh token (RFC 6749 6), rotating it."""
+        one = {name: values[0] for name, values in form.items() if values}
+        presented = one.get("refresh_token", "")
+        with self._lock:
+            found = self._refresh.pop(presented, None)
+            if found is None:
+                family = self._used.get(presented)
+                if family is not None:
+                    self._end_grant(family)
+                    return 400, {
+                        "error": "invalid_grant",
+                        "error_description": "refresh token used twice; the grant is revoked",
+                    }
+                return 400, {"error": "invalid_grant", "error_description": "unknown token"}
+            self._used[presented] = found["family"]
+        if (one.get("client_id") or basic_client) != found["client_id"]:
+            return 400, {"error": "invalid_grant", "error_description": "not this client's"}
+        # No nonce on a renewed ID token (OIDC Core 12.2 allows leaving it out).
+        return 200, self._tokens(found, found["family"])
+
+    def revoke(self, form: dict[str, list[str]]) -> None:
+        """RFC 7009: forget a refresh token (and its grant). Unknown ones are fine."""
+        token = form.get("token", [""])[0]
+        with self._lock:
+            found = self._refresh.get(token)
+            if found is not None:
+                self._end_grant(found["family"])
+
+    def _end_grant(self, family: str) -> None:
+        for token in [t for t, grant in self._refresh.items() if grant["family"] == family]:
+            del self._refresh[token]
+
+    def _tokens(
+        self, grant: dict[str, Any], family: str, nonce: str | None = None
+    ) -> dict[str, Any]:
+        email, groups, client = grant["email"], grant["groups"], grant["client_id"]
+        refresh = secrets.token_urlsafe(24)
+        with self._lock:
+            self._refresh[refresh] = {
+                "client_id": client,
+                "email": email,
+                "groups": groups,
+                "family": family,
+            }
+        return {
             "token_type": "Bearer",
-            "expires_in": 3600,
-            "id_token": self.token(
-                email, groups, audience=found["client_id"], nonce=found.get("nonce")
-            ),
-            "access_token": self.token(email, groups),
-            "refresh_token": secrets.token_urlsafe(24),
+            "expires_in": self.token_ttl,
+            "id_token": self.token(email, groups, audience=client, ttl=self.token_ttl, nonce=nonce),
+            "access_token": self.token(email, groups, ttl=self.token_ttl),
+            "refresh_token": refresh,
         }
 
 
-def make_server(port: int = 0) -> tuple[Issuer, ThreadingHTTPServer]:
+def _basic_client(header: str) -> str | None:
+    """The client id in HTTP Basic credentials (any secret is accepted)."""
+    if not header.lower().startswith("basic "):
+        return None
+    pair = base64.b64decode(header[6:]).decode("utf-8", "replace")
+    return unquote(pair.partition(":")[0])
+
+
+def make_server(port: int = 0, token_ttl: int = 3600) -> tuple[Issuer, ThreadingHTTPServer]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             path, _, query = self.path.partition("?")
@@ -198,12 +270,14 @@ def make_server(port: int = 0) -> tuple[Issuer, ThreadingHTTPServer]:
             elif self.path == "/authorize":
                 self._decide(form)
             elif self.path == "/token" and form.get("grant_type") == ["authorization_code"]:
-                basic = self.headers.get("authorization", "")
-                client = None
-                if basic.lower().startswith("basic "):
-                    pair = base64.b64decode(basic[6:]).decode("utf-8", "replace")
-                    client = unquote(pair.partition(":")[0])
+                client = _basic_client(self.headers.get("authorization", ""))
                 self._answer(*issuer.redeem(form, client))
+            elif self.path == "/token" and form.get("grant_type") == ["refresh_token"]:
+                client = _basic_client(self.headers.get("authorization", ""))
+                self._answer(*issuer.renew(form, client))
+            elif self.path == "/revoke":
+                issuer.revoke(form)
+                self._answer(200, {})
             elif self.path == "/token" and "email" in form:
                 token = issuer.token(
                     form["email"][0],
@@ -231,7 +305,7 @@ def make_server(port: int = 0) -> tuple[Issuer, ThreadingHTTPServer]:
     # Loopback only: anyone who can reach it can be anyone.
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.daemon_threads = True
-    issuer = Issuer(f"http://127.0.0.1:{server.server_address[1]}")
+    issuer = Issuer(f"http://127.0.0.1:{server.server_address[1]}", token_ttl)
     return issuer, server
 
 
@@ -253,8 +327,14 @@ def start(port: int = 0) -> Iterator[Issuer]:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=9400)
+    parser.add_argument(
+        "--token-ttl",
+        type=int,
+        default=3600,
+        help="Seconds the sign-in flow's tokens last (default 3600).",
+    )
     args = parser.parse_args(argv)
-    issuer, server = make_server(args.port)
+    issuer, server = make_server(args.port, args.token_ttl)
     print(f"issuer {issuer.url} (signs a token for anyone who asks)", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
