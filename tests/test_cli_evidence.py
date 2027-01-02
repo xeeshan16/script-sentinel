@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -94,7 +95,9 @@ def test_export_takes_a_period(shop: list[str]) -> None:
     code, out = _invoke("evidence", "export", "shop", "--since", "last tuesday", *shop)
     assert code == 2
     assert "--since takes an ISO date or time" in out
-    code, out = _invoke("evidence", "export", "shop", "--since", "2027-01-01", *shop)
+    # A start after the default end (now). Relative, so the test doesn't expire.
+    later = (datetime.now(UTC) + timedelta(days=30)).date().isoformat()
+    code, out = _invoke("evidence", "export", "shop", "--since", later, *shop)
     assert code == 2
     assert "the period's start must be before its end" in out
     code, out = _invoke("evidence", "export", "nope", *shop)
