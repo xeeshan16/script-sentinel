@@ -29,6 +29,7 @@ from script_sentinel import evidence
 from script_sentinel.app import create_app
 from script_sentinel.config import Settings
 from script_sentinel.db.models import ApiKeyRole
+from script_sentinel.sealing import generate_key
 from script_sentinel.triage_ui import SECURITY_HEADERS
 from tests.conftest import FixtureSite
 from tests.test_api_auth import _issue
@@ -553,3 +554,82 @@ def test_a_cancelled_or_unasked_for_return_signs_nobody_in(
     expect(page.locator("#notice")).to_have_text(
         "Couldn't sign in: signed in as 'oidc:carol@example.com', but your groups give no role here"
     )
+
+
+# --- Kept sign-ins (SENTINEL_TRIAGE_SESSION_HOURS) ------------------------------------------
+
+
+@pytest.fixture
+def with_sessions(
+    sqlite_url: str, fixture_site: FixtureSite, cdn: FixtureSite
+) -> Iterator[tuple[Sentinel, Any]]:
+    with example_issuer.start() as issuer:
+        # Short enough that the first renewal has to go to the provider (under the 90 s
+        # a kept token is reused for), long enough to sign in first.
+        issuer.token_ttl = 85
+        settings = Settings(
+            database_url=sqlite_url,
+            auth_mode="api_key",
+            oidc_issuer=issuer.url,
+            oidc_audience="script-sentinel,triage",
+            oidc_role_map="admin=sec-admins",
+            triage_oidc_client_id="triage",
+            triage_session_hours=8,
+            webhook_keys=f"k1={generate_key()}",
+        )
+        with _serve(settings, fixture_site, cdn) as running:
+            yield running, issuer
+
+
+@needs_browser
+def test_a_kept_sign_in_renews_resumes_in_a_new_tab_and_signs_out(
+    page: Page, with_sessions: tuple[Sentinel, Any]
+) -> None:
+    sentinel, issuer = with_sessions
+    bearers: list[str] = []
+    page.on(
+        "request",
+        lambda r: bearers.append(r.headers.get("authorization", "")) if "/v1/" in r.url else None,
+    )
+    page.clock.install()
+    page.goto(f"{sentinel.url}/triage")
+    page.get_by_role("button", name="Sign in with 127.0.0.1").click()
+    _at_the_provider(page, "alice@example.com", "sec-admins")
+    expect(page.locator("#who")).to_contain_text("oidc:alice@example.com (signed in)")
+    first = bearers[-1]
+    # The cookie is there, but the page's script can't see it.
+    [cookie] = page.context.cookies()
+    assert (cookie["name"], cookie["httpOnly"], cookie["sameSite"]) == (
+        "sentinel_triage_session",
+        True,
+        "Strict",
+    )
+    assert cookie["path"] == "/triage/session"
+    assert page.evaluate("document.cookie") == ""
+
+    # Before the token expires the page trades the cookie for a new one.
+    with page.expect_response(lambda r: r.url.endswith("/triage/session")) as renewal:
+        page.clock.fast_forward("00:30")
+    assert renewal.value.status == 200
+    page.get_by_role("tab", name="Findings").click()
+    expect(page.locator("#findings-list .row").first).to_be_visible()
+    assert bearers[-1].startswith("Bearer ")
+    assert bearers[-1] != first
+    expect(page.locator("#main")).to_be_visible()
+
+    # A new tab starts signed in, without a trip to the provider.
+    tab = page.context.new_page()
+    visited: list[str] = []
+    tab.on("request", lambda r: visited.append(r.url))
+    tab.goto(f"{sentinel.url}/triage")
+    expect(tab.locator("#who")).to_contain_text("oidc:alice@example.com (signed in)")
+    assert not any(url.startswith(issuer.url) for url in visited)
+
+    # Signing out ends the session for every tab: a reload asks to sign in again.
+    with tab.expect_response(lambda r: r.request.method == "DELETE") as ended:
+        tab.get_by_role("button", name="Sign out").click()
+    assert ended.value.status == 204
+    assert page.context.cookies() == []
+    tab.reload()
+    expect(tab.locator("#notice")).to_contain_text("or sign in with 127.0.0.1")
+    tab.close()

@@ -9,6 +9,13 @@
 // string and is taken out of the address at once, and POST triage/token exchanges it on
 // this origin for a token the page then uses like a pasted one.
 //
+// When the server keeps sign-ins (sign_in.sessions), the sign-in also sets an HttpOnly
+// cookie this file can't read. Before the token expires the page trades it for a new one
+// (POST triage/session), a new tab or a reload starts the same way, and signing out ends
+// the session (DELETE triage/session). The cookie's path keeps it to those two; the
+// sign-in's request allows cookies only so the browser stores it, and /v1 calls carry
+// the bearer alone.
+//
 // Rules this file keeps:
 // * Data is hostile (a diff is a skimmer's code, a locator a URL an attacker picked), so
 //   the DOM is built from elements and text nodes only, never from HTML strings, and no
@@ -31,6 +38,7 @@
     whoami: null, // GET v1/whoami, or null if the API doesn't answer it (then offer all)
     signIn: null, // GET triage/config's sign_in: where to send people to sign in, or null
     expiry: null, // the timer that signs out when the key or token expires
+    session: null, // {expires_at, renew_at} while the server keeps this sign-in, or null
     site: null,
     tab: "approvals",
     script: null, // the selected pending script's id
@@ -137,7 +145,7 @@
   }
 
   /** Call the API. Paths are relative (``v1/...``), so a proxy prefix keeps working. */
-  async function api(method, path, { body, query, text } = {}) {
+  async function api(method, path, { body, query, text, cookie } = {}) {
     const url = new URL(path, document.baseURI);
     for (const [name, value] of Object.entries(query || {}))
       if (value !== null && value !== undefined && value !== "") url.searchParams.set(name, value);
@@ -148,7 +156,8 @@
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      credentials: "omit",
+      // Cookies only for the session endpoints (and the sign-in, which sets one).
+      credentials: cookie ? "same-origin" : "omit",
       cache: "no-store",
     });
     if (!response.ok) {
@@ -334,7 +343,9 @@
     notify("Signing in…");
     let answer;
     try {
+      // With the cookie allowed, so a kept sign-in's cookie is stored.
       answer = await api("POST", "triage/token", {
+        cookie: true,
         body: {
           code: params.get("code") || "",
           code_verifier: pending.verifier,
@@ -347,7 +358,50 @@
       return;
     }
     $("remember").checked = Boolean(pending.remember);
+    state.session = answer.session || null;
     connect(answer.token);
+  }
+
+  /** Trade the session cookie for a current token; null when there is no session. */
+  async function resume() {
+    if (!state.signIn || !state.signIn.sessions) return null;
+    try {
+      return await api("POST", "triage/session", { body: {}, cookie: true });
+    } catch {
+      return null;
+    }
+  }
+
+  /** Renew before the token expires. A session that ended signs out; a provider that
+   * can't be reached is tried again until the current token runs out. */
+  async function renew() {
+    let answer;
+    try {
+      answer = await api("POST", "triage/session", { body: {}, cookie: true });
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        state.session = null;
+        signOut();
+        notify(`Your session ended: ${error.message}`, "info");
+        return;
+      }
+      const at = state.whoami && state.whoami.expires_at && Date.parse(state.whoami.expires_at);
+      if (at && Date.now() >= at - 5000) {
+        signOut();
+        notify("Your sign-in expired and couldn't be renewed. Sign in again.", "info");
+        return;
+      }
+      const wait = at ? Math.min(30000, Math.max(1000, at - 5000 - Date.now())) : 30000;
+      window.clearTimeout(state.expiry);
+      state.expiry = window.setTimeout(renew, wait);
+      return;
+    }
+    state.token = answer.token;
+    state.session = answer.session;
+    if (state.whoami) state.whoami.expires_at = answer.expires_at;
+    store($("remember").checked ? answer.token : "");
+    showWho();
+    watchExpiry();
   }
 
   // --- Signing in, sites and tabs -----------------------------------------------------------
@@ -362,10 +416,16 @@
     $("token").disabled = false;
   }
 
-  /** Sign out when the key or token stops working, rather than on the next click. */
+  /** Sign out when the key or token stops working, rather than on the next click; with a
+   * session, renew instead. */
   function watchExpiry() {
     window.clearTimeout(state.expiry);
     state.expiry = null;
+    if (state.session) {
+      const due = Math.max(1000, Date.parse(state.session.renew_at) - Date.now());
+      if (due <= 2 ** 31 - 1) state.expiry = window.setTimeout(renew, due);
+      return;
+    }
     const at = state.whoami && state.whoami.expires_at && Date.parse(state.whoami.expires_at);
     if (!at) return;
     const left = Math.max(0, at - Date.now());
@@ -429,6 +489,11 @@
   }
 
   function signOut() {
+    if (state.session) {
+      // Ends it on the server and at the provider; the page is signed out either way.
+      api("DELETE", "triage/session", { cookie: true }).catch(() => {});
+    }
+    state.session = null;
     state.token = "";
     state.whoami = null;
     window.clearTimeout(state.expiry);
@@ -1162,6 +1227,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     $("signin").addEventListener("submit", (event) => {
       event.preventDefault();
+      state.session = null; // a pasted key or token isn't kept by the server
       connect($("token").value.trim());
     });
     $("signout").addEventListener("click", signOut);
@@ -1191,6 +1257,13 @@
     await loadSignIn();
     const params = new URLSearchParams(window.location.search);
     if (params.has("code") || params.has("error")) return finishSignIn(params);
+    // A kept sign-in (a new tab, a reload): no trip to the provider.
+    const resumed = await resume();
+    if (resumed) {
+      state.session = resumed.session;
+      $("remember").checked = Boolean(readStored());
+      return connect(resumed.token);
+    }
     const stored = readStored();
     if (stored) {
       $("remember").checked = true;
